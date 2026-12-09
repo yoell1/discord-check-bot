@@ -3,7 +3,8 @@
 
 명령어 (음성 채널에 들어가 있는 상태에서 입력)
 1) !체크
-   - 답장 없이 입력하면: 이 채널에서 이모지 반응이 달린 가장 최근 메시지를 자동으로 찾아 확인
+   - 답장 없이 입력하면: !체크시작 으로 올린 가장 최근 체크 메시지를 찾아 확인
+     (없으면 이모지 반응이 달린 가장 최근 메시지)
    - 메시지에 답장으로 입력하면: 그 메시지를 확인
    - !체크 메시지ID 로 입력하면: 그 메시지를 확인
 2) !체크시작 [분]
@@ -71,12 +72,25 @@ async def build_report(target, voice_channel):
     return f"**{voice_channel.name}** 체크 현황 ({done}/{total})\n체크 안 한 사람:\n{names}"
 
 
+CHECK_START_MARK = "📢"  # !체크시작 으로 봇이 올린 체크 메시지의 첫 글자
+
+
 async def find_latest_check_message(ctx):
-    """명령어보다 앞의 메시지 중, 이모지 반응이 달린 가장 최근 메시지를 찾는다."""
+    """명령어보다 앞의 메시지 중 확인할 체크 메시지를 찾는다.
+
+    1순위: !체크시작 으로 봇이 올린 가장 최근 체크 메시지
+    2순위: 사람이 올린 메시지 중 이모지 반응이 달린 가장 최근 메시지
+    (봇이 올린 결과 메시지와 ! 로 시작하는 명령어 메시지는 건너뜀)
+    """
+    fallback = None
     async for msg in ctx.channel.history(limit=SEARCH_LIMIT, before=ctx.message):
-        if msg.reactions and not msg.content.startswith("!"):
-            return msg
-    return None
+        if msg.author == bot.user:
+            if msg.content.startswith(CHECK_START_MARK):
+                return msg
+            continue
+        if fallback is None and msg.reactions and not msg.content.startswith("!"):
+            fallback = msg
+    return fallback
 
 
 @bot.command(name="체크")
@@ -122,8 +136,12 @@ async def check_start(ctx, minutes: int = DEFAULT_MINUTES):
 
     await asyncio.sleep(minutes * 60)
 
-    report = await build_report(target, voice_channel)
-    await target.reply(f"⏰ {minutes}분 지났어요!\n{report}", mention_author=False)
+    try:
+        report = await build_report(target, voice_channel)
+        await target.reply(f"⏰ {minutes}분 지났어요!\n{report}", mention_author=False)
+    except discord.NotFound:
+        # 기다리는 동안 체크 메시지가 삭제된 경우
+        await ctx.send(f"⚠️ 체크 메시지가 삭제되어서 결과를 알려드릴 수 없어요. 다시 `!체크시작 {minutes}` 를 입력해 주세요.")
 
 
 @check.error
