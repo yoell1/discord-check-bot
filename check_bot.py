@@ -11,9 +11,17 @@
    - 봇이 체크 메시지를 올리고, 정해진 시간(기본 3분)이 지나면
      반응하지 않은 사람 목록을 자동으로 알려줌
    - 예) !체크시작 5   → 5분 뒤 자동 확인
+3) !출석부 [날짜]
+   - 음성 채널에 들어오고 나간 기록(attendance.csv)으로 그날 참가한 사람 목록을 보여줌
+   - 음성 채널에 들어가 있으면 그 채널만, 아니면 서버의 모든 음성 채널
+   - 예) !출석부            → 오늘
+         !출석부 2026-12-09 → 그 날짜
+   - 기록은 봇이 켜져 있는 동안만 남음 (이 폴더의 attendance.csv, 엑셀로 열림)
 """
 import asyncio
+import csv
 import os
+from datetime import datetime
 
 import discord
 from discord.ext import commands
@@ -43,9 +51,94 @@ intents.message_content = True  # !체크 같은 명령어 읽기
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 
+# ───────────────────────── 출석 기록 ─────────────────────────
+ATTENDANCE_PATH = os.path.join(BASE_DIR, "attendance.csv")
+ATTENDANCE_HEADER = ["날짜", "시간", "구분", "이름", "사용자ID", "채널", "채널ID", "서버ID"]
+JOIN, LEAVE = "입장", "퇴장"
+
+
+def log_attendance(event, member, channel):
+    """입장/퇴장 한 줄을 attendance.csv 에 추가한다. (엑셀에서 한글이 안 깨지게 utf-8-sig)"""
+    now = datetime.now()
+    new_file = not os.path.exists(ATTENDANCE_PATH)
+    with open(ATTENDANCE_PATH, "a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        if new_file:
+            writer.writerow(ATTENDANCE_HEADER)
+        writer.writerow([
+            now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S"), event,
+            member.display_name, member.id, channel.name, channel.id, channel.guild.id,
+        ])
+
+
+def read_attendance(date, guild_id, channel_id=None):
+    """해당 날짜·서버(·채널)의 기록을 시간순으로 읽는다."""
+    if not os.path.exists(ATTENDANCE_PATH):
+        return []
+    with open(ATTENDANCE_PATH, newline="", encoding="utf-8-sig") as f:
+        rows = [r for r in csv.DictReader(f)
+                if r["날짜"] == date and r["서버ID"] == str(guild_id)
+                and (channel_id is None or r["채널ID"] == str(channel_id))]
+    rows.sort(key=lambda r: r["시간"])
+    return rows
+
+
+def summarize_attendance(rows, date, now=None):
+    """사람별로 첫 입장 시간, 마지막 퇴장 시간, 총 참여 시간을 계산한다."""
+    now = now or datetime.now()
+    people = {}  # 사용자ID -> 정보
+    for r in rows:
+        t = datetime.strptime(f"{r['날짜']} {r['시간']}", "%Y-%m-%d %H:%M:%S")
+        p = people.setdefault(r["사용자ID"], {
+            "name": r["이름"], "first": t, "last_leave": None,
+            "joined_at": None, "seconds": 0, "channels": [],
+        })
+        p["name"] = r["이름"]  # 가장 최근 닉네임으로
+        if r["채널"] not in p["channels"]:
+            p["channels"].append(r["채널"])
+        if r["구분"] == JOIN:
+            if p["joined_at"] is None:
+                p["joined_at"] = t
+        else:  # 퇴장
+            if p["joined_at"] is not None:
+                p["seconds"] += (t - p["joined_at"]).total_seconds()
+                p["joined_at"] = None
+            p["last_leave"] = t
+
+    # 아직 나가지 않은 사람: 오늘이면 지금까지, 지난 날짜면 그날 자정까지
+    end_of_day = datetime.strptime(date + " 23:59:59", "%Y-%m-%d %H:%M:%S")
+    until = min(now, end_of_day)
+    for p in people.values():
+        p["still_in"] = p["joined_at"] is not None
+        if p["still_in"]:
+            p["seconds"] += max(0, (until - p["joined_at"]).total_seconds())
+    return sorted(people.values(), key=lambda p: p["first"])
+
+
+def format_minutes(seconds):
+    minutes = int(seconds // 60)
+    return f"{minutes // 60}시간 {minutes % 60}분" if minutes >= 60 else f"{minutes}분"
+
+
 @bot.event
 async def on_ready():
     print(f"로그인 완료: {bot.user}")
+    # 봇이 켜질 때 이미 음성 채널에 있던 사람도 입장으로 기록
+    for guild in bot.guilds:
+        for channel in guild.voice_channels:
+            for member in channel.members:
+                if not member.bot:
+                    log_attendance(JOIN, member, channel)
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if member.bot or before.channel == after.channel:
+        return  # 봇이거나, 마이크 음소거 같은 상태 변경이면 무시
+    if before.channel is not None:
+        log_attendance(LEAVE, member, before.channel)
+    if after.channel is not None:
+        log_attendance(JOIN, member, after.channel)
 
 
 async def build_report(target, voice_channel):
@@ -142,6 +235,42 @@ async def check_start(ctx, minutes: int = DEFAULT_MINUTES):
     except discord.NotFound:
         # 기다리는 동안 체크 메시지가 삭제된 경우
         await ctx.send(f"⚠️ 체크 메시지가 삭제되어서 결과를 알려드릴 수 없어요. 다시 `!체크시작 {minutes}` 를 입력해 주세요.")
+
+
+@bot.command(name="출석부")
+async def attendance(ctx, date: str = None):
+    date = date or datetime.now().strftime("%Y-%m-%d")
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        await ctx.send("날짜는 `2026-12-09` 처럼 입력해 주세요. 예) `!출석부 2026-12-09`")
+        return
+
+    channel = ctx.author.voice.channel if ctx.author.voice else None
+    rows = read_attendance(date, ctx.guild.id, channel.id if channel else None)
+    where = f"**{channel.name}**" if channel else "**모든 음성 채널**"
+    if not rows:
+        await ctx.send(f"{date} {where} 출석 기록이 없어요.")
+        return
+
+    people = summarize_attendance(rows, date)
+    lines = [f"📋 {date} {where} 출석부 ({len(people)}명)"]
+    for i, p in enumerate(people, 1):
+        leave = "참여 중" if p["still_in"] else f"{p['last_leave']:%H:%M} 퇴장"
+        line = f"{i}. {p['name']} - {p['first']:%H:%M} 입장, {leave} (총 {format_minutes(p['seconds'])})"
+        if channel is None:
+            line += f" [{', '.join(p['channels'])}]"
+        lines.append(line)
+
+    # 디스코드 메시지 길이 제한(2000자)에 맞춰 나눠 보내기
+    chunk = ""
+    for line in lines:
+        if len(chunk) + len(line) + 1 > 1900:
+            await ctx.send(chunk)
+            chunk = ""
+        chunk += line + "\n"
+    if chunk:
+        await ctx.send(chunk)
 
 
 @check.error

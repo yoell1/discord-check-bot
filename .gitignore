@@ -1,1 +1,3 @@
 .env
+attendance.csv
+__pycache__/
