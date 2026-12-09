@@ -17,6 +17,9 @@
    - 예) !출석부            → 오늘
          !출석부 2026-12-09 → 그 날짜
    - 기록은 봇이 켜져 있는 동안만 남음 (이 폴더의 attendance.csv, 엑셀로 열림)
+4) !참가자
+   - 지금 음성 채널에 들어와 있는 사람만 목록으로 보여줌
+   - 음성 채널에 들어가 있으면 그 채널만, 아니면 서버의 모든 음성 채널
 """
 import asyncio
 import csv
@@ -271,6 +274,31 @@ async def attendance(ctx, date: str = None):
         chunk += line + "\n"
     if chunk:
         await ctx.send(chunk)
+
+
+@bot.command(name="참가자")
+async def participants(ctx):
+    if ctx.author.voice:
+        channels = [ctx.author.voice.channel]
+    else:
+        channels = ctx.guild.voice_channels
+
+    lines = []
+    total = 0
+    for channel in channels:
+        members = [m for m in channel.members if not m.bot]
+        if not members:
+            continue
+        total += len(members)
+        lines.append(f"🔊 **{channel.name}** ({len(members)}명)")
+        lines.extend(f"{i}. {m.display_name}" for i, m in enumerate(members, 1))
+
+    if not lines:
+        where = f"**{channels[0].name}**" if ctx.author.voice else "음성 채널"
+        await ctx.send(f"지금 {where} 에 들어와 있는 사람이 없어요.")
+        return
+    header = f"👥 지금 참가 중인 사람 ({total}명)"
+    await ctx.send("\n".join([header] + lines)[:1990])
 
 
 @check.error
