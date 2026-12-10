@@ -25,8 +25,8 @@ import asyncio
 import csv
 import os
 import re
-import socket
 import sys
+import tempfile
 import traceback
 import zlib
 from datetime import datetime, timedelta
@@ -54,19 +54,24 @@ if not TOKEN:
 def ensure_single_instance():
     """같은 토큰으로 봇이 이미 켜져 있으면 종료한다. (답장이 두 번씩 나가는 것 방지)
 
-    토큰마다 정해진 번호의 내부 포트를 잡아 두고, 이미 잡혀 있으면 다른 봇이 켜져 있는 것.
-    봇이 꺼지면 포트도 자동으로 풀린다.
+    임시 폴더의 잠금 파일을 잠가 두고, 이미 잠겨 있으면 다른 봇이 켜져 있는 것.
+    봇이 꺼지면(강제 종료 포함) 잠금도 자동으로 풀린다. 네트워크를 쓰지 않아 방화벽 창이 뜨지 않음.
     """
-    port = 40000 + zlib.crc32(TOKEN.encode()) % 20000
-    lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    name = f"discord-bot-{zlib.crc32(TOKEN.encode()):08x}.lock"  # 토큰마다 다른 잠금 파일
+    lock_file = open(os.path.join(tempfile.gettempdir(), name), "a+")
     try:
-        lock.bind(("127.0.0.1", port))
-        lock.listen(1)
+        if os.name == "nt":
+            import msvcrt
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         print("이미 이 봇이 켜져 있어요. 두 개를 동시에 켤 수 없어서 이 창은 닫힙니다.")
         print("(작업 표시줄에 최소화된 검은 창이 있는지 확인하세요)")
         sys.exit(EXIT_ALREADY_RUNNING)
-    return lock  # 프로그램이 끝날 때까지 들고 있어야 함
+    return lock_file  # 프로그램이 끝날 때까지 열어 둬야 잠금이 유지됨
 
 
 _instance_lock = ensure_single_instance()
