@@ -190,6 +190,18 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 <td><code>!참가자</code></td>
 <td><strong>지금</strong> 음성 채널에 들어와 있는 사람만 목록으로 보여줌</td>
 </tr>
+<tr>
+<td><code>!권한추가 @이름</code></td>
+<td>그 사람에게 <code>!출석부</code> 권한을 줌 (<code>@역할</code> 이면 그 역할 전체)</td>
+</tr>
+<tr>
+<td><code>!권한삭제 @이름</code></td>
+<td>준 권한을 뺌</td>
+</tr>
+<tr>
+<td><code>!권한목록</code></td>
+<td>출석부 권한이 있는 사람·역할 목록</td>
+</tr>
 </tbody>
 </table>
 <blockquote>
@@ -245,6 +257,50 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 <li>봇이 꺼져 있던 사이에 나간 사람은, 봇이 다시 켜질 때 <strong>봇이 꺼진 시각에 퇴장</strong>한 것으로 처리됩니다. (계속 "참여 중"으로 남지 않음)</li>
 <li>봇이 꺼져 있던 사이에 들어온 사람은 봇이 켜진 시각에 입장한 것으로 기록됩니다.</li>
 <li><code>attendance.csv</code> 에는 참가자 이름이 들어 있으니 인터넷에 올리지 마세요. (<code>.gitignore</code> 에 들어 있어 GitHub에는 올라가지 않음)</li>
+</ul>
+<h3>출석부 권한 (<code>!권한추가</code> / <code>!권한삭제</code> / <code>!권한목록</code>)</h3>
+<p>출석부에는 다른 사람의 입장·퇴장 시간이 나오므로, <strong>아무나 볼 수 없게</strong> 되어 있습니다.</p>
+<ul>
+<li>디스코드에서 <strong><code>서버 관리</code> 권한이 있는 사람</strong>(서버 주인, 관리자)은 처음부터 <code>!출석부</code> 를 쓸 수 있습니다.</li>
+<li>그 외의 사람은 권한을 받아야 합니다. 권한이 없는 사람이 <code>!출석부</code> 를 치면 "권한을 받은 사람만 볼 수 있어요" 라고 답합니다.</li>
+<li><strong>권한이 있는 사람은 누구나</strong> 다른 사람에게 권한을 주거나 뺄 수 있습니다.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>명령어</th>
+<th>예시</th>
+<th>하는 일</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>!권한추가 @이름</code></td>
+<td><code>!권한추가 @이우진</code></td>
+<td>그 사람에게 권한을 줌</td>
+</tr>
+<tr>
+<td><code>!권한추가 @역할</code></td>
+<td><code>!권한추가 @선생님</code></td>
+<td>그 역할을 가진 사람 전체에게 권한을 줌</td>
+</tr>
+<tr>
+<td><code>!권한삭제 @이름</code></td>
+<td><code>!권한삭제 @이우진</code></td>
+<td>준 권한을 뺌</td>
+</tr>
+<tr>
+<td><code>!권한목록</code></td>
+<td><code>!권한목록</code></td>
+<td>지금 권한이 있는 사람·역할 목록</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>준 권한은 봇 폴더의 <code>access.json</code> 에 저장되어 <strong>봇을 껐다 켜도 유지</strong>됩니다.</li>
+<li><code>서버 관리</code> 권한이 있는 사람의 권한은 뺄 수 없습니다. (디스코드 서버 설정에서 관리 권한을 빼야 함)</li>
+<li>역할로 주면, 나중에 그 역할을 받는 사람도 자동으로 권한이 생깁니다. 선생님이 여러 명이면 <code>선생님</code> 역할을 만들어 역할로 주는 게 편합니다.</li>
+<li><code>!참가자</code> 는 디스코드 화면에서도 누구나 보이는 정보라 권한 없이 쓸 수 있습니다.</li>
 </ul>
 <h3>방법 4. 지금 참가자만 보기 <code>!참가자</code></h3>
 <ul>
@@ -365,6 +421,10 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 <tr>
 <td>같은 사람이 출석부에 두 번 나옴</td>
 <td>엑셀에서 <code>attendance.csv</code> 를 저장해 사용자ID가 바뀐 것 → 앞으로는 저장하지 말고 보기만</td>
+</tr>
+<tr>
+<td>"권한을 받은 사람만 볼 수 있어요"</td>
+<td><code>!출석부</code> 권한이 없음 → <code>서버 관리</code> 권한이 있는 사람이나 권한을 받은 사람에게 <code>!권한추가 @이름</code> 을 부탁</td>
 </tr>
 <tr>
 <td><code>!출석부</code> 에 "출석 기록이 없어요"</td>

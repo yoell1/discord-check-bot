@@ -20,9 +20,14 @@
 4) !참가자
    - 지금 음성 채널에 들어와 있는 사람만 목록으로 보여줌
    - 음성 채널에 들어가 있으면 그 채널만, 아니면 서버의 모든 음성 채널
+5) !권한추가 @이름(또는 @역할) / !권한삭제 @이름 / !권한목록
+   - !출석부 는 '서버 관리' 권한이 있는 사람과, 권한을 받은 사람만 쓸 수 있음
+   - 권한이 있는 사람은 다른 사람(또는 역할)에게 권한을 주거나 뺄 수 있음
+   - 준 권한은 이 폴더의 access.json 에 저장되어 봇을 껐다 켜도 유지됨
 """
 import asyncio
 import csv
+import json
 import os
 import re
 import sys
@@ -30,6 +35,7 @@ import tempfile
 import traceback
 import zlib
 from datetime import datetime, timedelta
+from typing import Union
 
 import discord
 from discord.ext import commands, tasks
@@ -628,8 +634,124 @@ async def check_start(ctx, minutes: int = DEFAULT_MINUTES):
         await ctx.send(f"⚠️ 체크 메시지가 삭제되어서 결과를 알려드릴 수 없어요. 다시 `!체크시작 {minutes}` 를 입력해 주세요.")
 
 
+# ───────────────────────── 출석부 권한 ─────────────────────────
+ACCESS_PATH = os.path.join(BASE_DIR, "access.json")  # {서버ID: {"users": [...], "roles": [...]}}
+
+
+def load_access():
+    try:
+        with open(ACCESS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_access(data):
+    tmp = ACCESS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, ACCESS_PATH)  # 저장 도중 꺼져도 파일이 깨지지 않게
+
+
+def guild_access(data, guild_id):
+    g = data.setdefault(str(guild_id), {})
+    g.setdefault("users", [])
+    g.setdefault("roles", [])
+    return g
+
+
+def is_server_manager(member):
+    perms = member.guild_permissions
+    return perms.administrator or perms.manage_guild
+
+
+def has_attendance_access(member):
+    """'서버 관리' 권한이 있거나, 본인 또는 본인의 역할이 권한을 받았으면 True"""
+    if is_server_manager(member):
+        return True
+    g = load_access().get(str(member.guild.id), {})
+    if str(member.id) in g.get("users", []):
+        return True
+    return any(str(role.id) in g.get("roles", []) for role in member.roles)
+
+
+async def deny_if_no_access(ctx):
+    if has_attendance_access(ctx.author):
+        return False
+    await ctx.send("출석부는 '서버 관리' 권한이 있는 사람이나 권한을 받은 사람만 볼 수 있어요. 권한이 있는 사람에게 `!권한추가` 를 부탁하세요.")
+    return True
+
+
+Target = Union[discord.Member, discord.Role]
+
+
+@bot.command(name="권한추가")
+async def access_add(ctx, *, target: Target):
+    if await deny_if_no_access(ctx):
+        return
+    data = load_access()
+    g = guild_access(data, ctx.guild.id)
+    kind = "roles" if isinstance(target, discord.Role) else "users"
+    label = f"역할 {show(target.name)}" if kind == "roles" else show(target.display_name)
+    if kind == "users" and is_server_manager(target):
+        await ctx.send(f"{label} 님은 '서버 관리' 권한이 있어서 이미 출석부를 볼 수 있어요.")
+        return
+    if str(target.id) in g[kind]:
+        await ctx.send(f"{label} 은(는) 이미 출석부 권한이 있어요.")
+        return
+    g[kind].append(str(target.id))
+    save_access(data)
+    await ctx.send(f"✅ {label} 에게 출석부 권한을 줬어요.")
+
+
+@bot.command(name="권한삭제")
+async def access_remove(ctx, *, target: Target):
+    if await deny_if_no_access(ctx):
+        return
+    data = load_access()
+    g = guild_access(data, ctx.guild.id)
+    kind = "roles" if isinstance(target, discord.Role) else "users"
+    label = f"역할 {show(target.name)}" if kind == "roles" else show(target.display_name)
+    if str(target.id) not in g[kind]:
+        extra = " ('서버 관리' 권한이 있는 사람은 뺄 수 없어요)" if kind == "users" and is_server_manager(target) else ""
+        await ctx.send(f"{label} 은(는) 받은 출석부 권한이 없어요.{extra}")
+        return
+    g[kind].remove(str(target.id))
+    save_access(data)
+    await ctx.send(f"🗑️ {label} 의 출석부 권한을 뺐어요.")
+
+
+@bot.command(name="권한목록")
+async def access_list(ctx):
+    if await deny_if_no_access(ctx):
+        return
+    g = load_access().get(str(ctx.guild.id), {})
+    lines = ["🔑 출석부 권한", "- '서버 관리' 권한이 있는 사람: 항상 가능"]
+    for uid in g.get("users", []):
+        m = ctx.guild.get_member(int(uid))
+        lines.append(f"- {show(m.display_name) if m else f'(서버에 없는 사람 {uid})'}")
+    for rid in g.get("roles", []):
+        r = ctx.guild.get_role(int(rid))
+        lines.append(f"- 역할 {show(r.name) if r else f'(지워진 역할 {rid})'}")
+    if not g.get("users") and not g.get("roles"):
+        lines.append("- 따로 권한을 받은 사람은 없어요. `!권한추가 @이름` 으로 줄 수 있어요.")
+    await send_long(ctx, "\n".join(lines))
+
+
+@access_add.error
+@access_remove.error
+async def access_error(ctx, error):
+    if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument, commands.BadUnionArgument)):
+        await ctx.send("권한을 줄 사람이나 역할을 정확히 적어 주세요. 예) `!권한추가 @이우진`, `!권한추가 @선생님`")
+    else:
+        raise error
+
+
 @bot.command(name="출석부")
 async def attendance(ctx, *, date_text: str = None):
+    if await deny_if_no_access(ctx):
+        return
     date = parse_date(date_text)
     if date is None:
         await ctx.send("날짜를 알아보지 못했어요. 예) `!출석부 12-9`, `!출석부 2026.12.9`, `!출석부 12월 9일`, `!출석부 어제`")
