@@ -1,8 +1,8 @@
 """
 디스코드 체크 확인 봇
 
-명령어 (음성 채널에 들어가 있는 상태에서 입력)
-1) !체크
+명령어 (!참가자 를 뺀 모든 명령어는 '서버 관리' 권한이 있거나 !권한추가 로 권한을 받은 사람만 사용)
+1) !체크  (음성 채널에 들어가 있는 상태에서)
    - 답장 없이 입력하면: !체크시작 으로 올린 가장 최근 체크 메시지를 찾아 확인
      (없으면 이모지 반응이 달린 가장 최근 메시지)
    - 메시지에 답장으로 입력하면: 그 메시지를 확인
@@ -864,6 +864,8 @@ async def find_latest_check_message(ctx):
 
 @bot.command(name="체크")
 async def check(ctx, message_id: int = None):
+    if await deny_if_no_access(ctx):
+        return
     if ctx.author.voice is None:
         await ctx.send("먼저 음성 채널에 들어가 있어야 해요.")
         return
@@ -886,6 +888,8 @@ async def check(ctx, message_id: int = None):
 
 @bot.command(name="체크시작")
 async def check_start(ctx, minutes: int = DEFAULT_MINUTES):
+    if await deny_if_no_access(ctx):
+        return
     if ctx.author.voice is None:
         await ctx.send("먼저 음성 채널에 들어가 있어야 해요.")
         return
@@ -959,7 +963,7 @@ def has_attendance_access(member):
 async def deny_if_no_access(ctx):
     if has_attendance_access(ctx.author):
         return False
-    await ctx.send("출석부는 '서버 관리' 권한이 있는 사람이나 권한을 받은 사람만 볼 수 있어요. 권한이 있는 사람에게 `!권한추가` 를 부탁하세요.")
+    await ctx.send("이 명령어는 '서버 관리' 권한이 있는 사람이나 권한을 받은 사람만 쓸 수 있어요. 권한이 있는 사람에게 `!권한추가` 를 부탁하세요.")
     return True
 
 
