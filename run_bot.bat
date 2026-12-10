@@ -5,8 +5,8 @@ where python >nul 2>nul || set PY=py
 
 :loop
 %PY% check_bot.py
-if errorlevel 3 goto tokenproblem
-if errorlevel 2 goto already
+if "%errorlevel%"=="3" goto tokenproblem
+if "%errorlevel%"=="2" goto already
 rem If the bot stops because of an error, restart it after 10 seconds
 timeout /t 10 /nobreak >nul
 goto loop

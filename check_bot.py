@@ -15,7 +15,7 @@
    - 음성 채널에 들어오고 나간 기록(attendance.csv)으로 그날 참가한 사람 목록을 보여줌
    - 음성 채널에 들어가 있으면 그 채널만, 아니면 서버의 모든 음성 채널
    - 예) !출석부              → 오늘
-         !출석부 2026-12-9    → 그 날짜 (2026.12.9, 12/9, 12월 9일, 1209, 어제 등도 가능)
+         !출석부 2026-12-9    → 그 날짜 (2026.12.9, 12/9, 12월 9일, 9일, 1209, 어제 등도 가능)
    - 기록은 봇이 켜져 있는 동안만 남음 (이 폴더의 attendance.csv, 엑셀로 열림)
 4) !참가자
    - 지금 음성 채널에 들어와 있는 사람만 목록으로 보여줌
@@ -85,7 +85,52 @@ intents.members = True          # 서버 멤버 정보
 intents.voice_states = True     # 음성 채널 참가자 정보
 intents.message_content = True  # !체크 같은 명령어 읽기
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+# 봇 메시지로는 어떤 알림(@everyone, @사람, @역할)도 가지 않게 막음
+bot = commands.Bot(command_prefix="!", intents=intents,
+                   allowed_mentions=discord.AllowedMentions.none())
+
+
+def show(name):
+    """닉네임·채널 이름을 디스코드에 그대로 보이게 (*, _, @ 같은 글자가 서식/알림으로 바뀌지 않게)"""
+    return discord.utils.escape_mentions(discord.utils.escape_markdown(str(name)))
+
+
+def split_message(text, limit=1900):
+    """디스코드 메시지 길이 제한(2000자)에 맞게 줄 단위로 나눈다."""
+    chunks, chunk = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:  # 한 줄이 너무 길면 자름
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if chunk and len(chunk) + len(line) + 1 > limit:
+            chunks.append(chunk.rstrip("\n"))
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        chunks.append(chunk.rstrip("\n"))
+    return chunks
+
+
+async def send_long(ctx, text, reply_to=None):
+    """긴 메시지는 여러 개로 나눠 보낸다. reply_to 가 있으면 첫 메시지는 그 메시지에 답장으로."""
+    for i, chunk in enumerate(split_message(text)):
+        if i == 0 and reply_to is not None:
+            await reply_to.reply(chunk, mention_author=False)
+        else:
+            await ctx.send(chunk)
+
+
+def tracked_channel(channel):
+    """출석으로 셀 채널이면 그대로, 아니면 None. (잠수(AFK) 채널은 출석으로 세지 않음)"""
+    if channel is None or channel == channel.guild.afk_channel:
+        return None
+    return channel
+
+
+def voice_channels_of(guild):
+    """일반 음성 채널 + 스테이지 채널 (잠수 채널 제외)"""
+    return [c for c in list(guild.voice_channels) + list(guild.stage_channels)
+            if tracked_channel(c) is not None]
 
 
 # ───────────────────────── 출석 기록 ─────────────────────────
@@ -118,9 +163,10 @@ def ensure_utf8(path):
     if not os.path.exists(path) or os.path.getsize(path) == 0:
         return
     with open(path, "rb") as f:
+        if f.read(3) == b"\xef\xbb\xbf":
+            return  # 정상(utf-8 BOM) — 파일 전체를 읽을 필요 없음
+        f.seek(0)
         data = f.read()
-    if data.startswith(b"\xef\xbb\xbf"):
-        return
     try:
         data.decode("utf-8")
         return
@@ -162,6 +208,7 @@ def normalize_row(r):
         return None
     if r[2] not in (JOIN, LEAVE):
         return None
+    r[3], r[5] = excel_unsafe(r[3]), excel_unsafe(r[5])
     return [date, time] + r[2:]
 
 
@@ -199,10 +246,24 @@ def flush_pending():
     return True
 
 
+FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def excel_safe(text):
+    """엑셀이 수식으로 실행하지 않게, = + - @ 로 시작하는 글자 앞에 ' 를 붙인다."""
+    text = str(text)
+    return "'" + text if text.startswith(FORMULA_START) else text
+
+
+def excel_unsafe(text):
+    """excel_safe 로 붙인 ' 를 떼어 원래 이름으로 되돌린다."""
+    return text[1:] if text.startswith("'") and text[1:].startswith(FORMULA_START) else text
+
+
 def write_row(when, event, name, user_id, channel_name, channel_id, guild_id):
     """입장/퇴장 한 줄을 기록한다. attendance.csv 가 잠겨 있으면 임시 파일에 모아 둔다."""
     row = [when.strftime("%Y-%m-%d"), when.strftime("%H:%M:%S"), event,
-           str(name), str(user_id), str(channel_name), str(channel_id), str(guild_id)]
+           excel_safe(name), str(user_id), excel_safe(channel_name), str(channel_id), str(guild_id)]
     if flush_pending():  # 밀린 기록이 없거나 다 옮겼으면 바로 저장
         try:
             append_rows(ATTENDANCE_PATH, [row])
@@ -252,8 +313,11 @@ def open_sessions(rows):
 
 
 def save_last_seen():
-    with open(LAST_SEEN_PATH, "w", encoding="utf-8") as f:
-        f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    try:
+        with open(LAST_SEEN_PATH, "w", encoding="utf-8") as f:
+            f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    except OSError:
+        pass  # 백신 등이 잠깐 잡고 있으면 이번엔 건너뛰고 30초 뒤 다시
 
 
 def load_last_seen():
@@ -266,8 +330,11 @@ def load_last_seen():
 
 @tasks.loop(seconds=30)
 async def heartbeat():
-    save_last_seen()
-    flush_pending()  # 엑셀을 닫았으면 모아 둔 기록을 원래 파일로 옮김
+    try:
+        save_last_seen()
+        flush_pending()  # 엑셀을 닫았으면 모아 둔 기록을 원래 파일로 옮김
+    except Exception:
+        traceback.print_exc()  # 어떤 오류가 나도 30초마다 반복하는 작업은 멈추지 않게
 
 
 def reconcile_attendance(present, now=None, last_seen=None):
@@ -311,6 +378,18 @@ def parse_date(text, today=None):
         return (today - timedelta(days=words.get(text, 0))).strftime("%Y-%m-%d")
 
     nums = re.findall(r"\d+", text)
+    if len(nums) == 1 and len(nums[0]) <= 2:  # '9일' 처럼 날짜만 → 이번 달 (미래면 지난달)
+        try:
+            day = today.replace(day=int(nums[0]))
+        except ValueError:
+            return None
+        if day.date() > today.date():
+            prev_month = today.replace(day=1) - timedelta(days=1)
+            try:
+                day = prev_month.replace(day=int(nums[0]))
+            except ValueError:
+                return None
+        return day.strftime("%Y-%m-%d")
     if len(nums) == 1:  # 숫자만 붙여 쓴 경우
         n = nums[0]
         if len(n) == 8:
@@ -321,6 +400,7 @@ def parse_date(text, today=None):
             nums = [n[:-2], n[-2:]]
         else:
             return None
+    year_given = len(nums) == 3
     if len(nums) == 2:
         year, (month, day) = today.year, map(int, nums)
     elif len(nums) == 3:
@@ -330,14 +410,17 @@ def parse_date(text, today=None):
     else:
         return None
     try:
-        return datetime(year, month, day).strftime("%Y-%m-%d")
+        result = datetime(year, month, day)
+        if not year_given and result.date() > today.date():
+            result = result.replace(year=year - 1)  # 1월에 '12-9' → 작년 12월 9일
+        return result.strftime("%Y-%m-%d")
     except ValueError:
         return None
 
 
 def build_sessions(rows):
     """입장~퇴장을 한 덩어리(세션)로 묶는다. 퇴장이 아직 없으면 끝 = None."""
-    sessions, open_ = [], {}  # open_: (사용자ID, 채널ID) -> 열린 세션
+    sessions, open_, latest_name = [], {}, {}  # open_: (사용자ID, 채널ID) -> 열린 세션
     for r in rows:
         t = datetime.strptime(f"{r['날짜']} {r['시간']}", "%Y-%m-%d %H:%M:%S")
         key = (r["사용자ID"], r["채널ID"])
@@ -348,9 +431,9 @@ def build_sessions(rows):
                 sessions.append(open_[key])
         elif key in open_:  # 짝이 없는 퇴장은 무시
             open_.pop(key)["end"] = t
-        for sess in sessions:
-            if sess["user"] == r["사용자ID"]:
-                sess["name"] = r["이름"]  # 가장 최근 닉네임으로
+        latest_name[r["사용자ID"]] = r["이름"]
+    for sess in sessions:
+        sess["name"] = latest_name[sess["user"]]  # 가장 최근 닉네임으로
     return sessions
 
 
@@ -406,7 +489,7 @@ async def on_ready():
     # 봇이 꺼져 있던(또는 연결이 끊겼던) 사이에 나간 사람은 퇴장, 들어온 사람은 입장 처리
     present = {}
     for guild in bot.guilds:
-        for channel in guild.voice_channels:
+        for channel in voice_channels_of(guild):
             for member in channel.members:
                 if not member.bot:
                     key = (str(guild.id), str(member.id), str(channel.id))
@@ -439,12 +522,13 @@ async def on_command_error(ctx, error):
 
 @bot.event
 async def on_voice_state_update(member, before, after):
-    if member.bot or before.channel == after.channel:
+    old, new = tracked_channel(before.channel), tracked_channel(after.channel)
+    if member.bot or old == new:
         return  # 봇이거나, 마이크 음소거 같은 상태 변경이면 무시
-    if before.channel is not None:
-        log_attendance(LEAVE, member, before.channel)
-    if after.channel is not None:
-        log_attendance(JOIN, member, after.channel)
+    if old is not None:
+        log_attendance(LEAVE, member, old)   # 잠수 채널로 옮겨지면 퇴장으로 처리
+    if new is not None:
+        log_attendance(JOIN, member, new)
 
 
 async def build_report(target, voice_channel):
@@ -463,12 +547,13 @@ async def build_report(target, voice_channel):
 
     total = len(members)
     done = total - len(not_checked)
+    room = show(voice_channel.name)
     if not members:
-        return f"**{voice_channel.name}** 에 사람이 없어요."
+        return f"**{room}** 에 사람이 없어요."
     if not not_checked:
-        return f"🎉 {voice_channel.name} 전원 체크 완료! ({done}/{total})"
-    names = "\n".join(f"- {m.display_name}" for m in not_checked)
-    return f"**{voice_channel.name}** 체크 현황 ({done}/{total})\n체크 안 한 사람:\n{names}"
+        return f"🎉 {room} 전원 체크 완료! ({done}/{total})"
+    names = "\n".join(f"- {show(m.display_name)}" for m in not_checked)
+    return f"**{room}** 체크 현황 ({done}/{total})\n체크 안 한 사람:\n{names}"
 
 
 CHECK_START_MARK = "📢"  # !체크시작 으로 봇이 올린 체크 메시지의 첫 글자
@@ -511,7 +596,7 @@ async def check(ctx, message_id: int = None):
             return
 
     report = await build_report(target, voice_channel)
-    await target.reply(report, mention_author=False)
+    await send_long(ctx, report, reply_to=target)
 
 
 @bot.command(name="체크시작")
@@ -525,7 +610,7 @@ async def check_start(ctx, minutes: int = DEFAULT_MINUTES):
     voice_channel = ctx.author.voice.channel
 
     target = await ctx.send(
-        f"📢 **{voice_channel.name}** 체크해 주세요! 아무 이모지로 반응하면 돼요.\n"
+        f"📢 **{show(voice_channel.name)}** 체크해 주세요! 아무 이모지로 반응하면 돼요.\n"
         f"⏰ {minutes}분 뒤에 반응 안 한 사람을 알려드릴게요."
     )
     try:
@@ -537,7 +622,7 @@ async def check_start(ctx, minutes: int = DEFAULT_MINUTES):
 
     try:
         report = await build_report(target, voice_channel)
-        await target.reply(f"⏰ {minutes}분 지났어요!\n{report}", mention_author=False)
+        await send_long(ctx, f"⏰ {minutes}분 지났어요!\n{report}", reply_to=target)
     except discord.NotFound:
         # 기다리는 동안 체크 메시지가 삭제된 경우
         await ctx.send(f"⚠️ 체크 메시지가 삭제되어서 결과를 알려드릴 수 없어요. 다시 `!체크시작 {minutes}` 를 입력해 주세요.")
@@ -556,7 +641,7 @@ async def attendance(ctx, *, date_text: str = None):
     except OSError:
         await ctx.send("attendance.csv 파일을 읽을 수 없어요. 엑셀 등으로 열려 있다면 닫고 다시 입력해 주세요.")
         return
-    where = f"**{channel.name}**" if channel else "**모든 음성 채널**"
+    where = f"**{show(channel.name)}**" if channel else "**모든 음성 채널**"
     people = summarize_attendance(rows, date)
     if not people:
         await ctx.send(f"{date} {where} 출석 기록이 없어요.")
@@ -571,20 +656,12 @@ async def attendance(ctx, *, date_text: str = None):
         else:
             leave = f"{p['last_leave']:%H:%M} 퇴장"
         enter = "전날부터" if p["from_yesterday"] else f"{p['first']:%H:%M} 입장"
-        line = f"{i}. {p['name']} - {enter}, {leave} (총 {format_minutes(p['seconds'])})"
+        line = f"{i}. {show(p['name'])} - {enter}, {leave} (총 {format_minutes(p['seconds'])})"
         if channel is None:
-            line += f" [{', '.join(p['channels'])}]"
+            line += f" [{', '.join(show(c) for c in p['channels'])}]"
         lines.append(line)
 
-    # 디스코드 메시지 길이 제한(2000자)에 맞춰 나눠 보내기
-    chunk = ""
-    for line in lines:
-        if len(chunk) + len(line) + 1 > 1900:
-            await ctx.send(chunk)
-            chunk = ""
-        chunk += line + "\n"
-    if chunk:
-        await ctx.send(chunk)
+    await send_long(ctx, "\n".join(lines))
 
 
 @bot.command(name="참가자")
@@ -592,7 +669,7 @@ async def participants(ctx):
     if ctx.author.voice:
         channels = [ctx.author.voice.channel]
     else:
-        channels = ctx.guild.voice_channels
+        channels = voice_channels_of(ctx.guild)
 
     lines = []
     total = 0
@@ -601,15 +678,15 @@ async def participants(ctx):
         if not members:
             continue
         total += len(members)
-        lines.append(f"🔊 **{channel.name}** ({len(members)}명)")
-        lines.extend(f"{i}. {m.display_name}" for i, m in enumerate(members, 1))
+        lines.append(f"🔊 **{show(channel.name)}** ({len(members)}명)")
+        lines.extend(f"{i}. {show(m.display_name)}" for i, m in enumerate(members, 1))
 
     if not lines:
-        where = f"**{channels[0].name}**" if ctx.author.voice else "음성 채널"
+        where = f"**{show(channels[0].name)}**" if ctx.author.voice else "음성 채널"
         await ctx.send(f"지금 {where} 에 들어와 있는 사람이 없어요.")
         return
     header = f"👥 지금 참가 중인 사람 ({total}명)"
-    await ctx.send("\n".join([header] + lines)[:1990])
+    await send_long(ctx, "\n".join([header] + lines))
 
 
 @check.error
