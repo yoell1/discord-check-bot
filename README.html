@@ -180,7 +180,7 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 </tr>
 <tr>
 <td><code>!출석부</code></td>
-<td>오늘 음성 채널에 <strong>참가한 사람 목록</strong> (입장·퇴장 시간, 총 참여 시간)</td>
+<td>오늘 출석부: 사람별 <strong>출석 / 지각 / 결석</strong>과 입장·퇴장 시간, 총 참여 시간</td>
 </tr>
 <tr>
 <td><code>!출석부 12-9</code></td>
@@ -201,6 +201,26 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 <tr>
 <td><code>!권한목록</code></td>
 <td>출석부 권한이 있는 사람·역할 목록</td>
+</tr>
+<tr>
+<td><code>!출석기준</code></td>
+<td>수업 시작 시각, 지각 기준, 최소 참여 시간, 수강생 명단, 자동 알림 채널 보기·바꾸기</td>
+</tr>
+<tr>
+<td><code>!출석통계 12-1 12-31</code></td>
+<td>기간 동안 사람별 출석·지각·결석 일수와 출석률 (주말·공휴일·휴강일 제외)</td>
+</tr>
+<tr>
+<td><code>!휴강 12-24</code> / <code>!휴강취소 12-24</code></td>
+<td>휴강일 지정 / 취소 (통계에서 빠짐)</td>
+</tr>
+<tr>
+<td><code>!보강 12-27</code> / <code>!보강취소 12-27</code></td>
+<td>주말·공휴일이라도 수업한 날로 지정 / 취소</td>
+</tr>
+<tr>
+<td><code>!휴강목록</code></td>
+<td>휴강일·보강일 목록</td>
 </tr>
 </tbody>
 </table>
@@ -240,10 +260,11 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 <li>지난 날짜는 <code>!출석부 12-9</code> 처럼 날짜를 붙입니다. <code>2026.12.9</code>, <code>12/9</code>, <code>12월 9일</code>, <code>1209</code>, <code>어제</code>, <code>그제</code> 처럼 써도 됩니다.</li>
 <li>결과 예시</li>
 </ol>
-<pre><code>📋 2026-12-09 방송 출석부 (3명)
-1. 이우진 - 19:00 입장, 참여 중 (총 1시간 0분)
-2. 이고은 - 19:05 입장, 20:05 퇴장 (총 1시간 0분)
-3. 홍길동 - 19:10 입장, 참여 중 (총 1시간 0분)
+<pre><code>📋 2026-12-09 **방송** 출석부 — 출석 2 · 지각 1 · 결석 1
+1. ✅ 이우진 — 출석 · 08:55 입장, 11:00 퇴장 (총 2시간 5분)
+2. ✅ 홍길동 — 출석 · 09:05 체크로 출석
+3. ⏰ 이고은 — 지각 · 09:25 입장, 참여 중 (총 1시간 35분)
+4. ❌ 김철수 — 결석 · 들어오지 않음
 </code></pre>
 <ul>
 <li>중간에 나갔다 다시 들어오면 <strong>첫 입장 시간</strong>이 표시되고, 참여 시간은 들어와 있던 시간만 합산됩니다.</li>
@@ -256,12 +277,149 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 <li>닉네임이 <code>=</code>, <code>+</code>, <code>-</code>, <code>@</code> 로 시작하면 엑셀이 수식으로 실행하지 않도록 파일에는 앞에 <code>'</code> 를 붙여 저장합니다. (<code>!출석부</code> 에는 원래 이름으로 보임)</li>
 <li>봇이 꺼져 있던 사이에 나간 사람은, 봇이 다시 켜질 때 <strong>봇이 꺼진 시각에 퇴장</strong>한 것으로 처리됩니다. (계속 "참여 중"으로 남지 않음)</li>
 <li>봇이 꺼져 있던 사이에 들어온 사람은 봇이 켜진 시각에 입장한 것으로 기록됩니다.</li>
-<li><code>attendance.csv</code> 에는 참가자 이름이 들어 있으니 인터넷에 올리지 마세요. (<code>.gitignore</code> 에 들어 있어 GitHub에는 올라가지 않음)</li>
+<li><code>attendance.csv</code> 에는 참가자 이름이 들어 있으니 인터넷에 올리지 마세요. (<code>settings.json</code>, <code>access.json</code> 과 함께 <code>.gitignore</code> 에 들어 있어 GitHub에는 올라가지 않음)</li>
+</ul>
+<h3>출석 기준 정하기 <code>!출석기준</code></h3>
+<p>기준을 정해 두면 <code>!출석부</code> 와 <code>!출석통계</code> 에 <strong>출석 / 지각 / 결석</strong> 이 자동으로 표시됩니다. <code>!출석기준</code> 만 치면 지금 기준과 바꾸는 방법이 나옵니다.</p>
+<table>
+<thead>
+<tr>
+<th>명령어</th>
+<th>예시</th>
+<th>뜻</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>!출석기준 시작 시각</code></td>
+<td><code>!출석기준 시작 9:00</code> (<code>오후 2시</code> 도 가능)</td>
+<td>수업 시작 시각. 정하지 않으면 지각 판정 안 함</td>
+</tr>
+<tr>
+<td><code>!출석기준 지각 분</code></td>
+<td><code>!출석기준 지각 10</code> (기본 10분)</td>
+<td>시작 후 이 시간이 지나서 오면 <strong>지각</strong></td>
+</tr>
+<tr>
+<td><code>!출석기준 최소 분</code></td>
+<td><code>!출석기준 최소 30</code> (기본 0)</td>
+<td>음성 채널에 이 시간보다 적게 있으면 <strong>결석</strong></td>
+</tr>
+<tr>
+<td><code>!출석기준 명단 @역할</code></td>
+<td><code>!출석기준 명단 @수강생</code></td>
+<td>이 역할을 가진 사람 중 안 들어온 사람을 <strong>결석</strong>으로 표시</td>
+</tr>
+<tr>
+<td><code>!출석기준 알림 #채널</code></td>
+<td><code>!출석기준 알림 #공지</code></td>
+<td>지각 기준 시각에 <strong>아직 안 온 사람</strong>을 자동으로 올림</td>
+</tr>
+<tr>
+<td><code>!출석기준 주말 포함/제외</code></td>
+<td><code>!출석기준 주말 포함</code> (기본 제외)</td>
+<td>토·일요일을 수업일로 셀지</td>
+</tr>
+<tr>
+<td><code>!출석기준 공휴일 포함/제외</code></td>
+<td><code>!출석기준 공휴일 포함</code> (기본 제외)</td>
+<td>공휴일을 수업일로 셀지</td>
+</tr>
+</tbody>
+</table>
+<p>끄려면 <code>!출석기준 시작 없음</code>, <code>!출석기준 명단 없음</code>, <code>!출석기준 알림 없음</code> 처럼 씁니다.</p>
+<p><strong>출석 판단 방법</strong>
+- <strong>음성 채널에 들어온 사람은 아무것도 안 눌러도 자동으로 출석</strong>입니다.
+- 음성 채널에 들어오지 않고 강의만 듣는 사람은 <strong>체크 메시지에 아무 이모지나 누르면 <code>출석(체크)</code></strong> 로 인정됩니다. 누른 시각으로 지각 여부도 판단합니다.
+  - 체크 메시지는 <code>!체크시작</code> 으로 올린 메시지입니다. (기존 체크 기능은 그대로이고, 누른 기록이 출석에도 쓰임)
+  - 봇이 꺼져 있을 때 누른 이모지는 기록되지 않습니다.
+- 지각: 처음 들어온 시각(또는 체크한 시각)이 <code>시작 + 지각 기준</code> 보다 늦으면 지각. 전날부터 계속 있던 사람은 지각이 아닙니다.
+- 결석: 명단 역할인데 그날 음성 채널에도 안 들어오고 체크도 안 했거나, 들어왔어도 최소 참여 시간보다 짧으면 결석.</p>
+<h3>지각 기준 시각 자동 알림</h3>
+<p><code>시작 시각</code>, <code>명단</code>, <code>알림 채널</code> 을 정해 두면, 수업일마다 <strong>지각 기준 시각</strong>(예: 9:00 + 10분 = 9:10)에 봇이 알림 채널에 자동으로 올립니다.</p>
+<pre><code>⏰ 09:10 지각 기준 시각이에요.
+❌ 아직 안 온 사람 (1/4명, 음성 채널에도 없고 체크도 안 함):
+- 김철수
+(지금 들어오거나 체크하면 '지각' 으로 기록돼요)
+</code></pre>
+<ul>
+<li>토·일요일, 공휴일, 휴강일에는 올리지 않습니다. (보강일에는 올림)</li>
+<li>하루에 한 번만 올립니다. 그 시각에 봇이 꺼져 있었으면, 30분 안에 켜질 때만 늦게라도 올립니다.</li>
+</ul>
+<h3>기간 출석 통계 <code>!출석통계</code></h3>
+<table>
+<thead>
+<tr>
+<th>입력</th>
+<th>기간</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>!출석통계</code></td>
+<td>이번 달 1일 ~ 오늘</td>
+</tr>
+<tr>
+<td><code>!출석통계 12-1</code></td>
+<td>12월 1일 ~ 오늘</td>
+</tr>
+<tr>
+<td><code>!출석통계 12-1 12-31</code></td>
+<td>12월 1일 ~ 12월 31일 (<code>12-1~12-31</code>, <code>12-1 부터 12-31 까지</code> 도 가능)</td>
+</tr>
+</tbody>
+</table>
+<pre><code>📊 2026-12-01 ~ 2026-12-31 출석 통계 (수업 15일)
+1. 이우진 — 출석률 100% · 출석 14 · 지각 1 · 결석 0 · 총 42시간 10분
+2. 홍길동 — 출석률 93% · 출석 14 · 지각 0 · 결석 1 · 총 3시간 5분
+🚫 제외한 날: 12-12 토요일, 12-24 휴강, 12-25 공휴일(기독탄신일)
+</code></pre>
+<ul>
+<li><strong>수업일</strong> = 누군가 음성 채널에 들어오거나 체크한 날 중에서, <strong>토·일요일, 공휴일(설날·추석·대체공휴일 포함), 휴강일을 뺀 날</strong>입니다. 공휴일은 자동으로 계산되고, 휴강일은 직접 정합니다.</li>
+<li>출석률 = (출석 + 지각) ÷ 수업일. 체크로 출석한 사람도 출석으로 셉니다.</li>
+<li>아무도 들어오지 않은 날(봇이 꺼져 있던 날 포함)은 수업일로 세지 않습니다.</li>
+<li>명단은 <strong>지금</strong> 그 역할을 가진 사람 기준입니다. 중간에 역할을 받은 사람은 그 전 수업일이 결석으로 셀 수 있습니다.</li>
+</ul>
+<h3>휴강일·보강일 <code>!휴강</code> / <code>!보강</code></h3>
+<table>
+<thead>
+<tr>
+<th>명령어</th>
+<th>하는 일</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>!휴강 12-24</code></td>
+<td>그날을 휴강일로 지정 → 통계 수업일에서 빠지고, 자동 알림도 안 감. 여러 날은 <code>!휴강 12-24 12-31</code></td>
+</tr>
+<tr>
+<td><code>!휴강취소 12-24</code></td>
+<td>휴강 지정 취소</td>
+</tr>
+<tr>
+<td><code>!보강 12-27</code></td>
+<td>토·일요일이나 공휴일이라도 <strong>수업한 날</strong>로 지정</td>
+</tr>
+<tr>
+<td><code>!보강취소 12-27</code></td>
+<td>보강 지정 취소</td>
+</tr>
+<tr>
+<td><code>!휴강목록</code></td>
+<td>휴강일·보강일 목록</td>
+</tr>
+</tbody>
+</table>
+<ul>
+<li>휴강·보강은 앞으로의 날짜도 미리 정할 수 있습니다.</li>
+<li>정한 기준과 휴강일은 봇 폴더의 <code>settings.json</code> 에 저장되어 봇을 껐다 켜도 유지됩니다.</li>
 </ul>
 <h3>출석부 권한 (<code>!권한추가</code> / <code>!권한삭제</code> / <code>!권한목록</code>)</h3>
 <p>출석부에는 다른 사람의 입장·퇴장 시간이 나오므로, <strong>아무나 볼 수 없게</strong> 되어 있습니다.</p>
 <ul>
 <li>디스코드에서 <strong><code>서버 관리</code> 권한이 있는 사람</strong>(서버 주인, 관리자)은 처음부터 <code>!출석부</code> 를 쓸 수 있습니다.</li>
+<li>이 권한이 있어야 <code>!출석부</code>, <code>!출석기준</code>, <code>!출석통계</code>, <code>!휴강</code>·<code>!보강</code> 를 쓸 수 있습니다.</li>
 <li>그 외의 사람은 권한을 받아야 합니다. 권한이 없는 사람이 <code>!출석부</code> 를 치면 "권한을 받은 사람만 볼 수 있어요" 라고 답합니다.</li>
 <li><strong>권한이 있는 사람은 누구나</strong> 다른 사람에게 권한을 주거나 뺄 수 있습니다.</li>
 </ul>
@@ -347,7 +505,7 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 <li><strong>끄기</strong>: 실행 중인 검은 창을 닫습니다.</li>
 <li><strong>다시 켜기</strong>: <code>run_bot.bat</code> 더블클릭</li>
 <li><strong>자동 실행 해제</strong>: <code>Win + R</code> → <code>shell:startup</code> → <code>DiscordCheckBot.bat</code> 삭제 (작업 스케줄러로 등록했다면 거기서 <code>디코 체크봇</code> 삭제)</li>
-<li><strong>새 버전으로 업데이트</strong></li>
+<li><strong>새 버전으로 업데이트</strong> (새 버전은 공휴일 계산 라이브러리를 쓰므로, 파일을 바꾼 뒤 <code>setup.bat</code> 을 한 번 다시 실행하세요. 토큰은 그대로 유지됩니다)</li>
 <li>검은 창을 <strong>모두</strong> 닫습니다. (작업 관리자에 <code>Python</code> 이 남아 있으면 <code>작업 끝내기</code>)</li>
 <li>새 <code>check_bot.py</code> 를 <code>.env</code> 가 있는 폴더에 덮어씁니다.</li>
 <li><code>run_bot.bat</code> 을 다시 실행합니다.</li>
@@ -425,6 +583,18 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 <tr>
 <td>"권한을 받은 사람만 볼 수 있어요"</td>
 <td><code>!출석부</code> 권한이 없음 → <code>서버 관리</code> 권한이 있는 사람이나 권한을 받은 사람에게 <code>!권한추가 @이름</code> 을 부탁</td>
+</tr>
+<tr>
+<td>공휴일이 통계에서 안 빠짐 / <code>!출석기준</code> 에 "공휴일 정보를 못 불러옴"</td>
+<td>공휴일 라이브러리가 설치 안 됨 → <code>setup.bat</code> 다시 실행</td>
+</tr>
+<tr>
+<td>지각 기준 시각 알림이 안 옴</td>
+<td><code>!출석기준</code> 에서 시작 시각·명단·알림 채널이 모두 정해졌는지 확인. 봇에 그 채널의 메시지 보내기 권한이 있는지 확인. 주말·공휴일·휴강일에는 안 옴</td>
+</tr>
+<tr>
+<td>강의만 듣는 사람이 결석으로 나옴</td>
+<td>체크 메시지에 이모지를 눌러야 출석으로 인정됨 (봇이 켜져 있을 때 눌러야 함)</td>
 </tr>
 <tr>
 <td><code>!출석부</code> 에 "출석 기록이 없어요"</td>

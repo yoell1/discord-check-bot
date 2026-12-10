@@ -3,5 +3,6 @@ attendance.csv
 attendance_pending.csv
 last_seen.txt
 access.json
-access.json.tmp
+settings.json
+*.tmp
 __pycache__/

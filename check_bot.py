@@ -20,7 +20,15 @@
 4) !참가자
    - 지금 음성 채널에 들어와 있는 사람만 목록으로 보여줌
    - 음성 채널에 들어가 있으면 그 채널만, 아니면 서버의 모든 음성 채널
-5) !권한추가 @이름(또는 @역할) / !권한삭제 @이름 / !권한목록
+5) !출석기준 — 출석/지각/결석 기준 (수업 시작 시각, 지각 기준, 최소 참여 시간, 수강생 명단 역할)
+   - !출석기준 알림 #채널 : 지각 기준 시각이 되면 '아직 안 온 사람' 을 그 채널에 자동으로 올림
+   - !체크시작 메시지에 이모지를 누르면 음성 채널에 없어도 그날 '출석(체크)' 로 인정
+6) !출석통계 [시작날짜] [끝날짜] — 기간 동안 사람별 출석·지각·결석 일수와 출석률
+   - 토·일요일, 공휴일(대체공휴일 포함), !휴강 으로 정한 날은 수업일에서 빠짐
+   - !휴강 12-24 / !휴강취소 12-24 : 휴강일 직접 지정
+   - !보강 12-27 / !보강취소 12-27 : 주말·공휴일이라도 수업한 날로 직접 지정
+   - !휴강목록 : 휴강일·보강일 보기
+7) !권한추가 @이름(또는 @역할) / !권한삭제 @이름 / !권한목록
    - !출석부 는 '서버 관리' 권한이 있는 사람과, 권한을 받은 사람만 쓸 수 있음
    - 권한이 있는 사람은 다른 사람(또는 역할)에게 권한을 주거나 뺄 수 있음
    - 준 권한은 이 폴더의 access.json 에 저장되어 봇을 껐다 켜도 유지됨
@@ -40,6 +48,11 @@ from typing import Union
 import discord
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
+
+try:
+    import holidays as _holidays  # 한국 공휴일 (설날·추석·대체공휴일 포함)
+except ImportError:
+    _holidays = None
 
 # run_bot.bat 에 알려주는 종료 코드
 EXIT_ALREADY_RUNNING = 2  # 이미 같은 봇이 켜져 있음 → 다시 켜지 않음
@@ -143,6 +156,8 @@ def voice_channels_of(guild):
 ATTENDANCE_PATH = os.path.join(BASE_DIR, "attendance.csv")
 ATTENDANCE_HEADER = ["날짜", "시간", "구분", "이름", "사용자ID", "채널", "채널ID", "서버ID"]
 JOIN, LEAVE = "입장", "퇴장"
+CHECK = "체크"  # 체크 메시지에 이모지를 누른 기록 (음성 채널 없이 출석 인정)
+CHECK_START_MARK = "📢"  # 봇이 올린 체크 메시지의 첫 글자
 
 
 LAST_SEEN_PATH = os.path.join(BASE_DIR, "last_seen.txt")  # 봇이 마지막으로 살아 있던 시각
@@ -212,7 +227,7 @@ def normalize_row(r):
         time = datetime(2000, 1, 1, t[0], t[1], t[2]).strftime("%H:%M:%S")
     except ValueError:
         return None
-    if r[2] not in (JOIN, LEAVE):
+    if r[2] not in (JOIN, LEAVE, CHECK):
         return None
     r[3], r[5] = excel_unsafe(r[3]), excel_unsafe(r[5])
     return [date, time] + r[2:]
@@ -313,7 +328,7 @@ def open_sessions(rows):
         key = (r["서버ID"], r["사용자ID"], r["채널ID"])
         if r["구분"] == JOIN:
             state[key] = r
-        else:
+        elif r["구분"] == LEAVE:
             state.pop(key, None)
     return state
 
@@ -368,15 +383,17 @@ def read_attendance(guild_id, channel_id=None):
     """해당 서버(·채널)의 모든 기록을 시간순으로 읽는다. (자정을 넘긴 참여도 계산하려고 날짜로 자르지 않음)"""
     return [r for r in read_all_attendance()
             if r["서버ID"] == str(guild_id)
-            and (channel_id is None or r["채널ID"] == str(channel_id))]
+            and (channel_id is None or r["채널ID"] == str(channel_id) or r["구분"] == CHECK)]
 
 
-def parse_date(text, today=None):
+def parse_date(text, today=None, allow_future=False):
     """여러 형식의 날짜를 'YYYY-MM-DD' 로 바꾼다. 알아볼 수 없으면 None.
 
     가능한 예: 2026-12-9, 2026.12.09, 2026/12/9, 2026년 12월 9일, 26-12-9,
               12-9, 12/9, 12.9, 12월 9일, 20261209, 1209, 오늘, 어제, 그제
     """
+    """allow_future=False: 연도를 빼고 쓴 날짜가 미래면 작년으로 (지난 출석부를 볼 때)
+    allow_future=True : 그대로 올해로 (휴강일·보강일처럼 앞으로의 날짜를 정할 때)"""
     today = today or datetime.now()
     text = (text or "").strip()
     words = {"오늘": 0, "어제": 1, "그제": 2, "그저께": 2}
@@ -389,7 +406,7 @@ def parse_date(text, today=None):
             day = today.replace(day=int(nums[0]))
         except ValueError:
             return None
-        if day.date() > today.date():
+        if day.date() > today.date() and not allow_future:
             prev_month = today.replace(day=1) - timedelta(days=1)
             try:
                 day = prev_month.replace(day=int(nums[0]))
@@ -417,7 +434,7 @@ def parse_date(text, today=None):
         return None
     try:
         result = datetime(year, month, day)
-        if not year_given and result.date() > today.date():
+        if not year_given and result.date() > today.date() and not allow_future:
             result = result.replace(year=year - 1)  # 1월에 '12-9' → 작년 12월 9일
         return result.strftime("%Y-%m-%d")
     except ValueError:
@@ -435,7 +452,7 @@ def build_sessions(rows):
                 open_[key] = {"user": r["사용자ID"], "name": r["이름"], "channel": r["채널"],
                               "start": t, "end": None}
                 sessions.append(open_[key])
-        elif key in open_:  # 짝이 없는 퇴장은 무시
+        elif r["구분"] == LEAVE and key in open_:  # 짝이 없는 퇴장은 무시
             open_.pop(key)["end"] = t
         latest_name[r["사용자ID"]] = r["이름"]
     for sess in sessions:
@@ -460,7 +477,7 @@ def summarize_attendance(rows, date, now=None):
             continue  # 그날과 겹치지 않음
         clip_start, clip_end = max(start, day_start), min(real_end, day_end)
         p = people.setdefault(sess["user"], {
-            "name": sess["name"], "first": clip_start, "from_yesterday": False,
+            "user": sess["user"], "name": sess["name"], "first": clip_start, "from_yesterday": False,
             "last_leave": None, "still_in": False, "past_midnight": False,
             "seconds": 0, "channels": [],
         })
@@ -489,6 +506,249 @@ def format_minutes(seconds):
     return f"{minutes // 60}시간 {minutes % 60}분" if minutes >= 60 else f"{minutes}분"
 
 
+# ───────────────────────── 출석 기준 ─────────────────────────
+SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
+DEFAULT_SETTINGS = {"start": None, "late": 10, "min": 0, "roster_role": None,
+                    "skip_weekends": True, "skip_holidays": True, "off_days": [], "extra_days": [],
+                    "notify_channel": None, "last_notice": None}
+# start: 수업 시작 시각 "09:00" (없으면 지각 판정 안 함)
+# late: 시작 후 몇 분까지 출석으로 볼지 (넘으면 지각)
+# min: 음성 채널에 최소 몇 분 있어야 출석인지 (0 이면 들어오기만 하면 출석)
+# roster_role: 수강생 명단 역할 ID (이 역할인데 안 들어온 사람은 결석)
+# skip_weekends / skip_holidays: 토·일요일 / 공휴일을 수업일에서 뺄지
+# off_days: 휴강일 목록 ["2026-12-24", ...]
+# extra_days: 보강일 목록 — 주말·공휴일이라도 수업일로 셈
+# notify_channel: 지각 기준 시각에 '아직 안 온 사람' 을 올릴 채널 ID
+# last_notice: 마지막으로 알림을 올린 날짜 (하루에 한 번만 올리려고)
+
+
+def load_settings(guild_id):
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    return {**DEFAULT_SETTINGS, **(data.get(str(guild_id)) or {})}
+
+
+def save_settings(guild_id, settings):
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = {}
+    data[str(guild_id)] = settings
+    tmp = SETTINGS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, SETTINGS_PATH)
+
+
+def parse_clock(text):
+    """'9:00', '09:10', '9시', '9시 10분', '오후 2시', '14:30' → 'HH:MM'. 알 수 없으면 None."""
+    nums = [int(x) for x in re.findall(r"\d+", text or "")]
+    if not nums or len(nums) > 2:
+        return None
+    hour, minute = nums[0], (nums[1] if len(nums) == 2 else 0)
+    if "오후" in text and hour < 12:
+        hour += 12
+    if "오전" in text and hour == 12:
+        hour = 0
+    if not (0 <= hour < 24 and 0 <= minute < 60):
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def check_times(rows, date):
+    """그날 체크 메시지에 반응한 기록: {사용자ID: (첫 체크 시각, 이름)}"""
+    result = {}
+    for r in rows:
+        if r["구분"] == CHECK and r["날짜"] == date:
+            t = datetime.strptime(f"{r['날짜']} {r['시간']}", "%Y-%m-%d %H:%M:%S")
+            if r["사용자ID"] not in result or t < result[r["사용자ID"]][0]:
+                result[r["사용자ID"]] = (t, r["이름"])
+    return result
+
+
+def day_report(rows, date, settings, roster=None, now=None):
+    """그날 사람별 출석 상태를 정한다.
+
+    rows: 기록(입장/퇴장/체크), roster: 수강생 명단 {사용자ID: 이름} (없으면 결석 판정 안 함)
+    상태: 출석 / 지각 / 결석,  방법: 음성 / 체크
+    """
+    now = now or datetime.now()
+    voice = {p["user"]: p for p in summarize_attendance(rows, date, now)}
+    checks = check_times(rows, date)
+    start = None
+    if settings.get("start"):
+        start = datetime.strptime(f"{date} {settings['start']}", "%Y-%m-%d %H:%M")
+    late_after = start + timedelta(minutes=int(settings.get("late") or 0)) if start else None
+    min_seconds = int(settings.get("min") or 0) * 60
+
+    users = list(voice) + [u for u in checks if u not in voice]
+    users += [u for u in (roster or {}) if u not in voice and u not in checks]
+    report = []
+    for uid in users:
+        v, c = voice.get(uid), checks.get(uid)
+        name = (v or {}).get("name") or (c[1] if c else None) or (roster or {}).get(uid, uid)
+        if roster and uid in roster:
+            name = roster[uid]  # 지금 서버 닉네임으로
+        seconds = v["seconds"] if v else 0
+        by_voice = v is not None and seconds >= min_seconds
+        entry = {"user": uid, "name": name, "voice": v, "check": c[0] if c else None,
+                 "seconds": seconds, "in_roster": bool(roster and uid in roster)}
+        if by_voice or c:
+            arrivals = []
+            if by_voice and not v["from_yesterday"]:
+                arrivals.append(v["first"])
+            if c:
+                arrivals.append(c[0])
+            arrival = min(arrivals) if arrivals else None  # 전날부터 있던 사람은 지각 아님
+            late = bool(late_after and arrival and arrival > late_after)
+            entry.update(status="지각" if late else "출석", how="음성" if by_voice else "체크",
+                         arrival=arrival)
+        else:
+            entry.update(status="결석", how=None, arrival=None)
+        report.append(entry)
+    order = {"출석": 0, "지각": 1, "결석": 2}
+    report.sort(key=lambda e: (order[e["status"]], e["arrival"] or datetime.max, e["name"]))
+    return report
+
+
+def roster_members(guild, settings):
+    """명단 역할을 가진 사람들 {사용자ID: 닉네임}. 역할을 안 정했으면 None."""
+    role = guild.get_role(int(settings["roster_role"])) if settings.get("roster_role") else None
+    if role is None:
+        return None
+    return {str(m.id): m.display_name for m in role.members if not m.bot}
+
+
+_holiday_cache = {}
+
+
+def holiday_name(date):
+    """그날이 한국 공휴일이면 이름, 아니면 None"""
+    if _holidays is None:
+        return None
+    year = int(date[:4])
+    if year not in _holiday_cache:
+        try:
+            _holiday_cache[year] = _holidays.country_holidays("KR", years=year)
+        except Exception:
+            _holiday_cache[year] = {}
+    return _holiday_cache[year].get(datetime.strptime(date, "%Y-%m-%d").date())
+
+
+def day_off_reason(date, settings):
+    """수업일에서 빼는 날이면 이유(토요일/일요일/공휴일 이름/휴강), 아니면 None"""
+    if date in (settings.get("off_days") or []):
+        return "휴강"
+    if date in (settings.get("extra_days") or []):
+        return None  # 보강일은 주말·공휴일이라도 수업일
+    weekday = datetime.strptime(date, "%Y-%m-%d").weekday()
+    if settings.get("skip_weekends", True) and weekday >= 5:
+        return "토요일" if weekday == 5 else "일요일"
+    if settings.get("skip_holidays", True):
+        name = holiday_name(date)
+        if name:
+            return f"공휴일({name})"
+    return None
+
+
+async def reacted_user_ids(message):
+    """메시지에 어떤 이모지든 반응한 사람 ID (최신 상태로 다시 읽음)"""
+    message = await message.channel.fetch_message(message.id)
+    ids = set()
+    for reaction in message.reactions:
+        async for user in reaction.users():
+            ids.add(user.id)
+    return ids
+
+
+NOTICE_WINDOW_MINUTES = 30  # 봇이 지각 기준 시각에 꺼져 있었으면, 이 시간 안에 켜졌을 때만 늦게라도 올림
+
+
+def late_notice_text(guild, settings, rows, now):
+    """지각 기준 시각 알림 문장. 지금 올릴 때가 아니면 None."""
+    if not (settings.get("start") and settings.get("roster_role") and settings.get("notify_channel")):
+        return None
+    today = now.strftime("%Y-%m-%d")
+    if settings.get("last_notice") == today or day_off_reason(today, settings):
+        return None  # 오늘 이미 올렸거나, 주말·공휴일·휴강일
+    cutoff = datetime.strptime(f"{today} {settings['start']}", "%Y-%m-%d %H:%M") \
+        + timedelta(minutes=int(settings.get("late") or 0))
+    if not (cutoff <= now < cutoff + timedelta(minutes=NOTICE_WINDOW_MINUTES)):
+        return None
+    roster = roster_members(guild, settings)
+    if roster is None:
+        return None
+    came = {r["사용자ID"] for r in rows if r["날짜"] == today and r["구분"] in (JOIN, CHECK)}
+    came |= {str(m.id) for c in voice_channels_of(guild) for m in c.members}
+    absent = [name for uid, name in roster.items() if uid not in came]
+    head = f"⏰ {cutoff:%H:%M} 지각 기준 시각이에요."
+    if not absent:
+        return head + f"\n🎉 명단 {len(roster)}명 모두 왔어요!"
+    return (head + f"\n❌ 아직 안 온 사람 ({len(absent)}/{len(roster)}명, 음성 채널에도 없고 체크도 안 함):\n"
+            + "\n".join(f"- {show(n)}" for n in absent)
+            + "\n(지금 들어오거나 체크하면 '지각' 으로 기록돼요)")
+
+
+@tasks.loop(seconds=60)
+async def late_watch():
+    """1분마다 확인해서, 지각 기준 시각이 되면 '아직 안 온 사람' 을 알림 채널에 올린다."""
+    now = datetime.now()
+    for guild in bot.guilds:
+        try:
+            settings = load_settings(guild.id)
+            if not settings.get("notify_channel"):
+                continue
+            text = late_notice_text(guild, settings, read_attendance(guild.id), now)
+            if text is None:
+                continue
+            channel = guild.get_channel(int(settings["notify_channel"]))
+            if channel is None:
+                continue
+            settings["last_notice"] = now.strftime("%Y-%m-%d")
+            save_settings(guild.id, settings)  # 먼저 저장 → 실패해도 같은 알림이 두 번 가지 않게
+            await send_long(channel, text)
+        except Exception:
+            traceback.print_exc()  # 한 서버에서 오류가 나도 다른 서버·다음 분은 계속
+
+
+def class_days(rows, first, last, settings=None):
+    """기간 안의 수업일 = 누군가 음성 채널에 들어오거나 체크한 날 중, 주말·공휴일·휴강일이 아닌 날
+    돌려주는 값: (수업일 목록, 빠진 날 {날짜: 이유})"""
+    settings = settings or DEFAULT_SETTINGS
+    days, skipped = [], {}
+    for date in sorted({r["날짜"] for r in rows
+                        if r["구분"] in (JOIN, CHECK) and first <= r["날짜"] <= last}):
+        reason = day_off_reason(date, settings)
+        if reason:
+            skipped[date] = reason
+        else:
+            days.append(date)
+    return days, skipped
+
+
+def period_stats(rows, days, settings, roster=None, now=None):
+    """기간 통계: {사용자ID: {"name", "출석", "지각", "결석", "seconds"}}"""
+    stats = {}
+    for day in days:
+        seen = set()
+        for e in day_report(rows, day, settings, roster, now):
+            s = stats.setdefault(e["user"], {"name": e["name"], "출석": 0, "지각": 0, "결석": 0, "seconds": 0})
+            s["name"] = e["name"]
+            s[e["status"]] += 1
+            s["seconds"] += e["seconds"]
+            seen.add(e["user"])
+        for uid, s in stats.items():  # 그날 기록이 아예 없는 사람(명단 밖)은 결석
+            if uid not in seen:
+                s["결석"] += 1
+    for uid, s in stats.items():  # 처음 나타나기 전 날짜도 결석으로 세기
+        s["결석"] = len(days) - s["출석"] - s["지각"]
+    return stats
+
+
 @bot.event
 async def on_ready():
     print(f"로그인 완료: {bot.user}")
@@ -508,6 +768,8 @@ async def on_ready():
     save_last_seen()
     if not heartbeat.is_running():
         heartbeat.start()
+    if not late_watch.is_running():
+        late_watch.start()
 
 
 @bot.event
@@ -526,6 +788,32 @@ async def on_command_error(ctx, error):
     traceback.print_exception(type(error), error, error.__traceback__)
 
 
+_check_message_ids = {}  # 메시지ID -> 봇이 올린 체크 메시지인지 (매번 디스코드에 묻지 않게)
+
+
+@bot.event
+async def on_raw_reaction_add(payload):
+    """체크 메시지에 이모지를 누르면 '체크' 로 기록 → 음성 채널에 없어도 그날 출석 인정"""
+    if payload.guild_id is None or payload.member is None or payload.member.bot:
+        return
+    is_check = _check_message_ids.get(payload.message_id)
+    if is_check is None:
+        channel = bot.get_channel(payload.channel_id)
+        if channel is None:
+            return
+        try:
+            message = await channel.fetch_message(payload.message_id)
+        except discord.HTTPException:
+            return
+        is_check = message.author == bot.user and message.content.startswith(CHECK_START_MARK)
+        _check_message_ids[payload.message_id] = is_check
+    if not is_check:
+        return
+    channel = bot.get_channel(payload.channel_id)
+    write_row(datetime.now(), CHECK, payload.member.display_name, payload.member.id,
+              getattr(channel, "name", "체크"), payload.channel_id, payload.guild_id)
+
+
 @bot.event
 async def on_voice_state_update(member, before, after):
     old, new = tracked_channel(before.channel), tracked_channel(after.channel)
@@ -539,13 +827,7 @@ async def on_voice_state_update(member, before, after):
 
 async def build_report(target, voice_channel):
     """target 메시지에 반응하지 않은 음성 채널 인원을 정리한 문장을 만든다."""
-    target = await target.channel.fetch_message(target.id)  # 최신 반응 상태 다시 읽기
-
-    # 어떤 이모지든 반응을 남긴 사람 모으기
-    checked_ids = set()
-    for reaction in target.reactions:
-        async for user in reaction.users():
-            checked_ids.add(user.id)
+    checked_ids = await reacted_user_ids(target)
 
     # 음성 채널 인원 중 반응 안 한 사람 (봇은 제외)
     members = [m for m in voice_channel.members if not m.bot]
@@ -560,9 +842,6 @@ async def build_report(target, voice_channel):
         return f"🎉 {room} 전원 체크 완료! ({done}/{total})"
     names = "\n".join(f"- {show(m.display_name)}" for m in not_checked)
     return f"**{room}** 체크 현황 ({done}/{total})\n체크 안 한 사람:\n{names}"
-
-
-CHECK_START_MARK = "📢"  # !체크시작 으로 봇이 올린 체크 메시지의 첫 글자
 
 
 async def find_latest_check_message(ctx):
@@ -619,6 +898,7 @@ async def check_start(ctx, minutes: int = DEFAULT_MINUTES):
         f"📢 **{show(voice_channel.name)}** 체크해 주세요! 아무 이모지로 반응하면 돼요.\n"
         f"⏰ {minutes}분 뒤에 반응 안 한 사람을 알려드릴게요."
     )
+    _check_message_ids[target.id] = True
     try:
         await target.add_reaction("✅")  # 누르기 쉽게 미리 달아 둠 (봇은 집계에서 제외)
     except discord.Forbidden:
@@ -764,25 +1044,260 @@ async def attendance(ctx, *, date_text: str = None):
         await ctx.send("attendance.csv 파일을 읽을 수 없어요. 엑셀 등으로 열려 있다면 닫고 다시 입력해 주세요.")
         return
     where = f"**{show(channel.name)}**" if channel else "**모든 음성 채널**"
-    people = summarize_attendance(rows, date)
-    if not people:
+    settings = load_settings(ctx.guild.id)
+    report = day_report(rows, date, settings, roster_members(ctx.guild, settings))
+    if not report:
         await ctx.send(f"{date} {where} 출석 기록이 없어요.")
         return
 
-    lines = [f"📋 {date} {where} 출석부 ({len(people)}명)"]
-    for i, p in enumerate(people, 1):
-        if p["still_in"]:
-            leave = "참여 중"
-        elif p["past_midnight"]:
-            leave = "자정 이후까지"
+    count = {k: sum(e["status"] == k for e in report) for k in ("출석", "지각", "결석")}
+    off = day_off_reason(date, settings)
+    lines = [f"📋 {date} {where} 출석부 — 출석 {count['출석']} · 지각 {count['지각']} · 결석 {count['결석']}"]
+    for i, e in enumerate(report, 1):
+        v = e["voice"]
+        if e["how"] == "체크":
+            detail = f"{e['check']:%H:%M} 체크로 출석"
+        elif v:
+            if v["still_in"]:
+                leave = "참여 중"
+            elif v["past_midnight"]:
+                leave = "자정 이후까지"
+            else:
+                leave = f"{v['last_leave']:%H:%M} 퇴장"
+            enter = "전날부터" if v["from_yesterday"] else f"{v['first']:%H:%M} 입장"
+            detail = f"{enter}, {leave} (총 {format_minutes(e['seconds'])})"
+            if e["status"] == "결석":
+                detail += f" — 최소 {settings['min']}분 미만"
+            if channel is None:
+                detail += f" [{', '.join(show(c) for c in v['channels'])}]"
         else:
-            leave = f"{p['last_leave']:%H:%M} 퇴장"
-        enter = "전날부터" if p["from_yesterday"] else f"{p['first']:%H:%M} 입장"
-        line = f"{i}. {show(p['name'])} - {enter}, {leave} (총 {format_minutes(p['seconds'])})"
-        if channel is None:
-            line += f" [{', '.join(show(c) for c in p['channels'])}]"
-        lines.append(line)
+            detail = "들어오지 않음"
+        mark = {"출석": "✅", "지각": "⏰", "결석": "❌"}[e["status"]]
+        lines.append(f"{i}. {mark} {show(e['name'])} — {e['status']} · {detail}")
 
+    if off:
+        lines.append(f"🚫 이날은 {off}이라 `!출석통계` 의 수업일에서 빠져요.")
+    if not settings.get("start") or not settings.get("roster_role"):
+        missing = []
+        if not settings.get("start"):
+            missing.append("수업 시작 시각(지각 판정)")
+        if not settings.get("roster_role"):
+            missing.append("수강생 명단(결석 판정)")
+        lines.append(f"ℹ️ {', '.join(missing)}이 정해지지 않았어요. `!출석기준` 으로 정할 수 있어요.")
+    await send_long(ctx, "\n".join(lines))
+
+
+@bot.command(name="출석기준")
+async def criteria(ctx, item: str = None, *, value: str = None):
+    if await deny_if_no_access(ctx):
+        return
+    settings = load_settings(ctx.guild.id)
+    none_words = ("없음", "해제", "끄기", "0")
+    if item is None:
+        role = ctx.guild.get_role(int(settings["roster_role"])) if settings.get("roster_role") else None
+        notify = ctx.guild.get_channel(int(settings["notify_channel"])) if settings.get("notify_channel") else None
+        notify_text = f"#{show(notify.name)}" if notify else "정하지 않음 (자동 알림 안 함)"
+        if notify and not (settings.get("start") and role):
+            notify_text += " — 시작 시각과 명단도 정해야 알림이 가요"
+        await send_long(ctx, "\n".join([
+            "📏 출석 기준",
+            f"- 수업 시작 시각: {settings['start'] or '정하지 않음 (지각 판정 안 함)'}",
+            f"- 지각 기준: 시작 후 {settings['late']}분이 지나서 오면 지각",
+            f"- 최소 참여 시간: {str(settings['min']) + '분' if settings['min'] else '없음 (들어오기만 하면 출석)'}",
+            f"- 수강생 명단 역할: {('@' + show(role.name)) if role else '정하지 않음 (결석 판정 안 함)'}",
+            f"- 지각 기준 시각 알림 채널: {notify_text}",
+            f"- 토·일요일: {'수업일에서 뺌' if settings.get('skip_weekends', True) else '수업일에 포함'}",
+            f"- 공휴일: {'수업일에서 뺌' if settings.get('skip_holidays', True) else '수업일에 포함'}"
+            + ("" if _holidays else " (공휴일 정보를 못 불러옴 — setup.bat 다시 실행)"),
+            f"- 휴강일 {len(settings.get('off_days') or [])}일 · 보강일 {len(settings.get('extra_days') or [])}일 (`!휴강목록` 으로 확인)",
+            "- 체크 메시지에 이모지를 누르면 음성 채널에 없어도 출석으로 인정",
+            "",
+            "바꾸기: `!출석기준 시작 9:00` · `!출석기준 지각 10` · `!출석기준 최소 30` · `!출석기준 명단 @수강생`",
+            "주말·공휴일: `!출석기준 주말 포함` / `!출석기준 주말 제외` · `!출석기준 공휴일 포함` / `!출석기준 공휴일 제외`",
+            "자동 알림: `!출석기준 알림 #채널` (끄기: `!출석기준 알림 없음`)",
+            "끄기: `!출석기준 시작 없음` · `!출석기준 명단 없음` · `!출석기준 알림 없음`",
+        ]))
+        return
+    if value is None:
+        await ctx.send("바꿀 값을 같이 적어 주세요. 예) `!출석기준 시작 9:00`")
+        return
+    if item == "시작":
+        if value.strip() in none_words:
+            settings["start"] = None
+            msg = "수업 시작 시각을 지웠어요. 이제 지각 판정을 하지 않아요."
+        else:
+            clock = parse_clock(value)
+            if clock is None:
+                await ctx.send("시각을 알아보지 못했어요. 예) `!출석기준 시작 9:00`, `!출석기준 시작 오후 2시`")
+                return
+            settings["start"] = clock
+            msg = f"수업 시작 시각을 {clock} 로 정했어요."
+    elif item in ("지각", "최소"):
+        nums = re.findall(r"\d+", value)
+        if not nums or int(nums[0]) > 600:
+            await ctx.send(f"분을 숫자로 적어 주세요. 예) `!출석기준 {item} 10`")
+            return
+        key = "late" if item == "지각" else "min"
+        settings[key] = int(nums[0])
+        msg = (f"시작 후 {nums[0]}분이 지나서 오면 지각으로 볼게요." if key == "late"
+               else (f"음성 채널에 {nums[0]}분 이상 있어야 출석으로 볼게요." if int(nums[0])
+                     else "최소 참여 시간을 없앴어요. 들어오기만 하면 출석이에요."))
+    elif item == "명단":
+        if value.strip() in none_words:
+            settings["roster_role"] = None
+            msg = "수강생 명단을 지웠어요. 이제 안 들어온 사람을 결석으로 표시하지 않아요."
+        else:
+            try:
+                role = await commands.RoleConverter().convert(ctx, value.strip())
+            except commands.BadArgument:
+                await ctx.send("역할을 찾지 못했어요. 예) `!출석기준 명단 @수강생`")
+                return
+            settings["roster_role"] = str(role.id)
+            msg = f"@{show(role.name)} 역할을 수강생 명단으로 정했어요. ({sum(not m.bot for m in role.members)}명)"
+    elif item == "알림":
+        if value.strip() in none_words:
+            settings["notify_channel"] = None
+            msg = "지각 기준 시각 자동 알림을 껐어요."
+        else:
+            try:
+                target = await commands.TextChannelConverter().convert(ctx, value.strip())
+            except commands.BadArgument:
+                await ctx.send("채널을 찾지 못했어요. 예) `!출석기준 알림 #일반`")
+                return
+            settings["notify_channel"] = str(target.id)
+            when = ""
+            if settings.get("start"):
+                cut = datetime.strptime(settings["start"], "%H:%M") + timedelta(minutes=int(settings.get("late") or 0))
+                when = f" 매 수업일 {cut:%H:%M}에"
+            msg = f"#{show(target.name)} 채널에{when} '아직 안 온 사람' 을 자동으로 올릴게요."
+            if not settings.get("start") or not settings.get("roster_role"):
+                msg += " (수업 시작 시각과 수강생 명단도 정해야 알림이 가요)"
+    elif item in ("주말", "공휴일"):
+        key = "skip_weekends" if item == "주말" else "skip_holidays"
+        if "포함" in value:
+            settings[key] = False
+            msg = f"{item}도 수업일에 포함할게요."
+        elif "제외" in value or "빼" in value:
+            settings[key] = True
+            msg = f"{item}은 수업일에서 뺄게요."
+        else:
+            await ctx.send(f"`!출석기준 {item} 포함` 또는 `!출석기준 {item} 제외` 로 적어 주세요.")
+            return
+    else:
+        await ctx.send("`시작`, `지각`, `최소`, `명단`, `알림`, `주말`, `공휴일` 중에서 골라 주세요. `!출석기준` 만 치면 지금 기준을 볼 수 있어요.")
+        return
+    save_settings(ctx.guild.id, settings)
+    await ctx.send("✅ " + msg)
+
+
+def parse_dates(text):
+    """'12-24 12-31', '12-24, 12-31' 처럼 여러 날짜 → ['2026-12-24', ...]. 하나라도 틀리면 None."""
+    parts = [x for x in re.split(r"[\s,]+(?=\d|오늘|어제|그제)", (text or "").strip()) if x]
+    dates = [parse_date(x, allow_future=True) for x in parts]
+    return dates if dates and all(dates) else None
+
+
+async def edit_day_list(ctx, text, key, add, example):
+    """휴강일(off_days)/보강일(extra_days) 목록에 날짜를 넣거나 뺀다."""
+    if await deny_if_no_access(ctx):
+        return
+    dates = parse_dates(text)
+    if not dates:
+        await ctx.send(f"날짜를 적어 주세요. 예) `{example}`, 여러 날은 `{example} 12-31`")
+        return
+    settings = load_settings(ctx.guild.id)
+    current = set(settings.get(key) or [])
+    other = "extra_days" if key == "off_days" else "off_days"
+    if add:
+        changed = [d for d in dates if d not in current]
+        settings[key] = sorted(current | set(dates))
+        settings[other] = sorted(set(settings.get(other) or []) - set(dates))  # 휴강이면서 보강일 수는 없음
+    else:
+        changed = [d for d in dates if d in current]
+        settings[key] = sorted(current - set(dates))
+    save_settings(ctx.guild.id, settings)
+    label = "휴강일" if key == "off_days" else "보강일(수업한 날)"
+    if add:
+        note = " — `!출석통계` 의 수업일에서 빠져요." if key == "off_days" else " — 주말·공휴일이라도 `!출석통계` 의 수업일로 세요."
+        await ctx.send(f"✅ {label}로 정했어요: {', '.join(changed) if changed else '(이미 정해져 있음)'}{note}")
+    else:
+        await ctx.send(f"✅ {label}에서 뺐어요: {', '.join(changed)}" if changed else f"그 날짜는 {label}로 정해져 있지 않아요.")
+
+
+@bot.command(name="휴강")
+async def day_off(ctx, *, text: str = None):
+    await edit_day_list(ctx, text, "off_days", True, "!휴강 12-24")
+
+
+@bot.command(name="휴강취소")
+async def day_off_cancel(ctx, *, text: str = None):
+    await edit_day_list(ctx, text, "off_days", False, "!휴강취소 12-24")
+
+
+@bot.command(name="보강")
+async def extra_day(ctx, *, text: str = None):
+    await edit_day_list(ctx, text, "extra_days", True, "!보강 12-27")
+
+
+@bot.command(name="보강취소")
+async def extra_day_cancel(ctx, *, text: str = None):
+    await edit_day_list(ctx, text, "extra_days", False, "!보강취소 12-27")
+
+
+@bot.command(name="휴강목록")
+async def day_off_list(ctx):
+    if await deny_if_no_access(ctx):
+        return
+    settings = load_settings(ctx.guild.id)
+    off, extra = settings.get("off_days") or [], settings.get("extra_days") or []
+    lines = ["🗓️ 휴강일·보강일"]
+    lines += [f"- 휴강 {d}" for d in off] or ["- 휴강일 없음 (`!휴강 12-24` 로 지정)"]
+    lines += [f"- 보강 {d}" for d in extra] or ["- 보강일 없음 (`!보강 12-27` 로 지정)"]
+    lines.append("ℹ️ 토·일요일과 공휴일(대체공휴일 포함)은 따로 정하지 않아도 자동으로 빠져요.")
+    await send_long(ctx, "\n".join(lines))
+
+
+@bot.command(name="출석통계")
+async def stats(ctx, *, period: str = None):
+    if await deny_if_no_access(ctx):
+        return
+    today = datetime.now()
+    parts = [x for x in re.split(r"\s*(?:~|부터|까지)\s*|\s+(?=\d)", (period or "").strip()) if x]
+    if len(parts) >= 2:
+        first, last = parse_date(parts[0], allow_future=True), parse_date(" ".join(parts[1:]), allow_future=True)
+    elif len(parts) == 1:
+        first, last = parse_date(parts[0], allow_future=True), today.strftime("%Y-%m-%d")
+    else:
+        first, last = today.replace(day=1).strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
+    if first is None or last is None:
+        await ctx.send("날짜를 알아보지 못했어요. 예) `!출석통계 12-1 12-10`, `!출석통계 12-1` (오늘까지), `!출석통계` (이번 달)")
+        return
+    if first > last:
+        first, last = last, first
+    if first > today.strftime("%Y-%m-%d") and not re.search(r"\d{4}", period or ""):
+        # 연도 없이 쓴 기간이 통째로 미래면 작년 기간으로 (예: 1월에 '!출석통계 12-1 12-31')
+        first = f"{int(first[:4]) - 1}{first[4:]}"
+        last = f"{int(last[:4]) - 1}{last[4:]}"
+    try:
+        rows = read_attendance(ctx.guild.id)
+    except OSError:
+        await ctx.send("attendance.csv 파일을 읽을 수 없어요. 엑셀 등으로 열려 있다면 닫고 다시 입력해 주세요.")
+        return
+    settings = load_settings(ctx.guild.id)
+    days, skipped = class_days(rows, first, last, settings)
+    if not days:
+        await ctx.send(f"{first} ~ {last} 사이에 수업 기록이 없어요." + (f" (주말·공휴일·휴강일 {len(skipped)}일 제외)" if skipped else ""))
+        return
+    result = period_stats(rows, days, settings, roster_members(ctx.guild, settings))
+    ranked = sorted(result.values(), key=lambda s: (-(s["출석"] + s["지각"]), s["결석"], s["name"]))
+    lines = [f"📊 {first} ~ {last} 출석 통계 (수업 {len(days)}일)"]
+    for i, s in enumerate(ranked, 1):
+        rate = round((s["출석"] + s["지각"]) / len(days) * 100)
+        lines.append(f"{i}. {show(s['name'])} — 출석률 {rate}% · 출석 {s['출석']} · 지각 {s['지각']} · "
+                     f"결석 {s['결석']} · 총 {format_minutes(s['seconds'])}")
+    if skipped:
+        lines.append("🚫 제외한 날: " + ", ".join(f"{d[5:]} {why}" for d, why in skipped.items()))
+    lines.append("ℹ️ 수업일 = 누군가 음성 채널에 들어오거나 체크한 날 (토·일·공휴일·휴강일 제외). 출석률은 지각도 출석으로 셉니다.")
     await send_long(ctx, "\n".join(lines))
 
 
