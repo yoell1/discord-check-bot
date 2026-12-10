@@ -2,6 +2,8 @@
 디스코드 체크 확인 봇
 
 명령어 (!참가자 를 뺀 모든 명령어는 '서버 관리' 권한이 있거나 !권한추가 로 권한을 받은 사람만 사용)
+0) !기능 / !기능 켜기 이름 / !기능 끄기 이름 — 원하는 기능만 켜서 사용 (처음엔 '체크' 만 켜져 있음)
+   이름: 체크, 출석부, 자동알림, 통계, 참가자
 1) !체크  (음성 채널에 들어가 있는 상태에서)
    - 답장 없이 입력하면: !체크시작 으로 올린 가장 최근 체크 메시지를 찾아 확인
      (없으면 이모지 반응이 달린 가장 최근 메시지)
@@ -358,7 +360,7 @@ async def heartbeat():
         traceback.print_exc()  # 어떤 오류가 나도 30초마다 반복하는 작업은 멈추지 않게
 
 
-def reconcile_attendance(present, now=None, last_seen=None):
+def reconcile_attendance(present, now=None, last_seen=None, guild_ids=None):
     """봇이 꺼져 있던 사이의 변화를 맞춘다.
 
     present: 지금 음성 채널에 있는 사람 {(서버ID, 사용자ID, 채널ID): (이름, 채널이름)}
@@ -368,6 +370,9 @@ def reconcile_attendance(present, now=None, last_seen=None):
     now = now or datetime.now()
     left_at = last_seen if last_seen and last_seen <= now else now
     sessions = open_sessions(read_all_attendance())
+    if guild_ids is not None:  # 출석부 기능이 켜진 서버만
+        sessions = {k: r for k, r in sessions.items() if k[0] in guild_ids}
+        present = {k: v for k, v in present.items() if k[0] in guild_ids}
     for key, r in sessions.items():
         if key not in present:
             joined = datetime.strptime(f"{r['날짜']} {r['시간']}", "%Y-%m-%d %H:%M:%S")
@@ -508,6 +513,17 @@ def format_minutes(seconds):
 
 # ───────────────────────── 출석 기준 ─────────────────────────
 SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
+# ───────────────────────── 기능 켜기/끄기 ─────────────────────────
+FEATURES = {
+    "체크": "!체크, !체크시작 — 체크 메시지에 이모지 안 누른 사람 확인",
+    "출석부": "음성 채널 입장·퇴장 기록, !출석부, 체크 메시지로 출석 인정",
+    "자동알림": "지각 기준 시각에 '아직 안 온 사람' 을 채널에 자동으로 올림",
+    "통계": "!출석통계, !휴강, !보강 — 기간 출석률",
+    "참가자": "!참가자 — 지금 음성 채널에 있는 사람",
+}
+DEFAULT_FEATURES = {"체크": True, "출석부": False, "자동알림": False, "통계": False, "참가자": False}
+NEEDS_ATTENDANCE = ("자동알림", "통계")  # 출석 기록이 있어야 동작하는 기능
+
 DEFAULT_SETTINGS = {"start": None, "late": 10, "min": 0, "roster_role": None,
                     "skip_weekends": True, "skip_holidays": True, "off_days": [], "extra_days": [],
                     "notify_channel": None, "last_notice": None}
@@ -528,7 +544,22 @@ def load_settings(guild_id):
             data = json.load(f)
     except (OSError, ValueError):
         data = {}
-    return {**DEFAULT_SETTINGS, **(data.get(str(guild_id)) or {})}
+    saved = data.get(str(guild_id)) or {}
+    settings = {**DEFAULT_SETTINGS, **saved}
+    settings["features"] = {**DEFAULT_FEATURES, **(saved.get("features") or {})}
+    return settings
+
+
+def feature_on(guild_id, name):
+    return bool(load_settings(guild_id)["features"].get(name))
+
+
+async def feature_off(ctx, name):
+    """기능이 꺼져 있으면 안내하고 True"""
+    if feature_on(ctx.guild.id, name):
+        return False
+    await ctx.send(f"'{name}' 기능은 꺼져 있어요. 권한이 있는 사람이 `!기능 켜기 {name}` 명령어로 켤 수 있어요.")
+    return True
 
 
 def save_settings(guild_id, settings):
@@ -700,7 +731,8 @@ async def late_watch():
     for guild in bot.guilds:
         try:
             settings = load_settings(guild.id)
-            if not settings.get("notify_channel"):
+            if not settings.get("notify_channel") or not settings["features"].get("자동알림") \
+                    or not settings["features"].get("출석부"):
                 continue
             text = late_notice_text(guild, settings, read_attendance(guild.id), now)
             if text is None:
@@ -762,7 +794,8 @@ async def on_ready():
                     present[key] = (member.display_name, channel.name)
     flush_pending()
     try:
-        reconcile_attendance(present, last_seen=load_last_seen())
+        enabled = {str(g.id) for g in bot.guilds if feature_on(g.id, "출석부")}
+        reconcile_attendance(present, last_seen=load_last_seen(), guild_ids=enabled)
     except OSError:
         print("attendance.csv 를 읽지 못해 이번에는 입장/퇴장 맞추기를 건너뜁니다. (엑셀을 닫아 주세요)")
     save_last_seen()
@@ -796,6 +829,8 @@ async def on_raw_reaction_add(payload):
     """체크 메시지에 이모지를 누르면 '체크' 로 기록 → 음성 채널에 없어도 그날 출석 인정"""
     if payload.guild_id is None or payload.member is None or payload.member.bot:
         return
+    if not feature_on(payload.guild_id, "출석부"):
+        return  # 출석부 기능이 꺼져 있으면 기록하지 않음
     is_check = _check_message_ids.get(payload.message_id)
     if is_check is None:
         channel = bot.get_channel(payload.channel_id)
@@ -819,6 +854,8 @@ async def on_voice_state_update(member, before, after):
     old, new = tracked_channel(before.channel), tracked_channel(after.channel)
     if member.bot or old == new:
         return  # 봇이거나, 마이크 음소거 같은 상태 변경이면 무시
+    if not feature_on(member.guild.id, "출석부"):
+        return  # 출석부 기능이 꺼져 있으면 기록하지 않음
     if old is not None:
         log_attendance(LEAVE, member, old)   # 잠수 채널로 옮겨지면 퇴장으로 처리
     if new is not None:
@@ -866,6 +903,8 @@ async def find_latest_check_message(ctx):
 async def check(ctx, message_id: int = None):
     if await deny_if_no_access(ctx):
         return
+    if await feature_off(ctx, "체크"):
+        return
     if ctx.author.voice is None:
         await ctx.send("먼저 음성 채널에 들어가 있어야 해요.")
         return
@@ -889,6 +928,8 @@ async def check(ctx, message_id: int = None):
 @bot.command(name="체크시작")
 async def check_start(ctx, minutes: int = DEFAULT_MINUTES):
     if await deny_if_no_access(ctx):
+        return
+    if await feature_off(ctx, "체크"):
         return
     if ctx.author.voice is None:
         await ctx.send("먼저 음성 채널에 들어가 있어야 해요.")
@@ -1032,9 +1073,72 @@ async def access_error(ctx, error):
         raise error
 
 
+def present_members(guild):
+    return [(m, c) for c in voice_channels_of(guild) for m in c.members if not m.bot]
+
+
+@bot.command(name="기능")
+async def features_cmd(ctx, action: str = None, *, names: str = None):
+    if await deny_if_no_access(ctx):
+        return
+    settings = load_settings(ctx.guild.id)
+    feats = settings["features"]
+    if action is None:
+        lines = ["⚙️ 기능 켜기/끄기 (원하는 기능만 켜서 쓰세요)"]
+        for name, desc in FEATURES.items():
+            lines.append(f"{'✅ 켜짐' if feats.get(name) else '⬜ 꺼짐'}  **{name}** — {desc}")
+        lines += ["", "켜기: `!기능 켜기 출석부` · 끄기: `!기능 끄기 출석부` · 여러 개: `!기능 켜기 출석부 통계` · 전부: `!기능 켜기 전부`",
+                  "ℹ️ `!기능`, `!출석기준`, 권한 명령어는 항상 쓸 수 있어요."]
+        await send_long(ctx, "\n".join(lines))
+        return
+    turn_on = action.startswith("켜")
+    if not (turn_on or action.startswith("끄") or action.startswith("꺼")):
+        await ctx.send("`!기능 켜기 이름` 또는 `!기능 끄기 이름` 으로 적어 주세요. `!기능` 만 치면 목록이 나와요.")
+        return
+    wanted = list(FEATURES) if (names or "").strip() in ("전부", "모두", "다") else \
+        [n for n in re.split(r"[\s,]+", (names or "").strip()) if n]
+    unknown = [n for n in wanted if n not in FEATURES]
+    if not wanted or unknown:
+        await ctx.send(f"기능 이름을 확인해 주세요{(': ' + ', '.join(unknown)) if unknown else ''}. "
+                       f"가능한 이름: {', '.join(FEATURES)}")
+        return
+    notes = []
+    was_attendance = feats.get("출석부")
+    for n in wanted:
+        feats[n] = turn_on
+    if turn_on and any(n in NEEDS_ATTENDANCE for n in wanted) and not was_attendance and "출석부" not in wanted:
+        feats["출석부"] = True
+        notes.append("자동알림·통계는 출석 기록이 필요해서 '출석부' 도 같이 켰어요.")
+    if not turn_on and "출석부" in wanted:
+        for n in NEEDS_ATTENDANCE:
+            if feats.get(n):
+                feats[n] = False
+                notes.append(f"'{n}' 기능은 출석 기록이 필요해서 같이 껐어요.")
+    settings["features"] = feats
+    save_settings(ctx.guild.id, settings)
+
+    # 출석부를 켜고 끌 때 지금 음성 채널에 있는 사람의 입장/퇴장을 맞춰 둠
+    now = datetime.now()
+    if not was_attendance and feats.get("출석부"):
+        for m, c in present_members(ctx.guild):
+            log_attendance(JOIN, m, c, now)
+        notes.append("지금부터 음성 채널 입장·퇴장을 기록해요. (지금 들어와 있는 사람은 지금 입장으로 기록)")
+    elif was_attendance and not feats.get("출석부"):
+        for m, c in present_members(ctx.guild):
+            log_attendance(LEAVE, m, c, now)
+        notes.append("이제 입장·퇴장을 기록하지 않아요. (지금까지의 기록은 그대로 남아 있어요)")
+    if turn_on and feats.get("자동알림"):
+        if not (settings.get("start") and settings.get("roster_role") and settings.get("notify_channel")):
+            notes.append("자동알림은 `!출석기준` 에서 시작 시각·명단·알림 채널을 정해야 동작해요.")
+    state = "켰어요" if turn_on else "껐어요"
+    await ctx.send(f"✅ {', '.join(wanted)} 기능을 {state}." + ("\n" + "\n".join("ℹ️ " + x for x in notes) if notes else ""))
+
+
 @bot.command(name="출석부")
 async def attendance(ctx, *, date_text: str = None):
     if await deny_if_no_access(ctx):
+        return
+    if await feature_off(ctx, "출석부"):
         return
     date = parse_date(date_text)
     if date is None:
@@ -1205,6 +1309,8 @@ async def edit_day_list(ctx, text, key, add, example):
     """휴강일(off_days)/보강일(extra_days) 목록에 날짜를 넣거나 뺀다."""
     if await deny_if_no_access(ctx):
         return
+    if await feature_off(ctx, "통계"):
+        return
     dates = parse_dates(text)
     if not dates:
         await ctx.send(f"날짜를 적어 주세요. 예) `{example}`, 여러 날은 `{example} 12-31`")
@@ -1252,6 +1358,8 @@ async def extra_day_cancel(ctx, *, text: str = None):
 async def day_off_list(ctx):
     if await deny_if_no_access(ctx):
         return
+    if await feature_off(ctx, "통계"):
+        return
     settings = load_settings(ctx.guild.id)
     off, extra = settings.get("off_days") or [], settings.get("extra_days") or []
     lines = ["🗓️ 휴강일·보강일"]
@@ -1264,6 +1372,8 @@ async def day_off_list(ctx):
 @bot.command(name="출석통계")
 async def stats(ctx, *, period: str = None):
     if await deny_if_no_access(ctx):
+        return
+    if await feature_off(ctx, "통계"):
         return
     today = datetime.now()
     parts = [x for x in re.split(r"\s*(?:~|부터|까지)\s*|\s+(?=\d)", (period or "").strip()) if x]
@@ -1307,6 +1417,8 @@ async def stats(ctx, *, period: str = None):
 
 @bot.command(name="참가자")
 async def participants(ctx):
+    if await feature_off(ctx, "참가자"):
+        return
     if ctx.author.voice:
         channels = [ctx.author.voice.channel]
     else:
