@@ -227,6 +227,7 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 </code></pre>
 <ul>
 <li>중간에 나갔다 다시 들어오면 <strong>첫 입장 시간</strong>이 표시되고, 참여 시간은 들어와 있던 시간만 합산됩니다.</li>
+<li><strong>자정을 넘겨 참여해도</strong> 날짜별로 정확히 나뉩니다. 전날 밤에 들어와 자정을 넘긴 사람은 그날 출석부에 <code>자정 이후까지</code>, 다음 날 출석부에 <code>전날부터</code> 로 표시되고, 참여 시간도 날짜별로 나눠서 계산됩니다.</li>
 <li>기록은 봇 폴더의 <code>attendance.csv</code> 에 쌓이며 <strong>엑셀로 열 수 있습니다.</strong> (날짜, 시간, 입장/퇴장, 이름 등)</li>
 <li><strong>엑셀로 열어 둔 채로 써도 기록은 빠지지 않습니다.</strong> 파일이 열려 있는 동안의 기록은 <code>attendance_pending.csv</code> 에 잠시 모아 두었다가, 엑셀을 닫으면 30초 안에 자동으로 <code>attendance.csv</code> 에 합쳐집니다. 그동안에도 <code>!출석부</code> 결과는 정확하게 나옵니다.</li>
 <li>엑셀에 열려 있는 화면에는 새 기록이 바로 보이지 않습니다. <strong>엑셀을 닫았다가 다시 열면</strong> 보입니다.</li>

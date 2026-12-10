@@ -291,10 +291,10 @@ def reconcile_attendance(present, now=None, last_seen=None):
             write_row(now, JOIN, name, user_id, channel_name, channel_id, guild_id)
 
 
-def read_attendance(date, guild_id, channel_id=None):
-    """해당 날짜·서버(·채널)의 기록을 시간순으로 읽는다."""
+def read_attendance(guild_id, channel_id=None):
+    """해당 서버(·채널)의 모든 기록을 시간순으로 읽는다. (자정을 넘긴 참여도 계산하려고 날짜로 자르지 않음)"""
     return [r for r in read_all_attendance()
-            if r["날짜"] == date and r["서버ID"] == str(guild_id)
+            if r["서버ID"] == str(guild_id)
             and (channel_id is None or r["채널ID"] == str(channel_id))]
 
 
@@ -335,35 +335,63 @@ def parse_date(text, today=None):
         return None
 
 
-def summarize_attendance(rows, date, now=None):
-    """사람별로 첫 입장 시간, 마지막 퇴장 시간, 총 참여 시간을 계산한다."""
-    now = now or datetime.now()
-    people = {}  # 사용자ID -> 정보
+def build_sessions(rows):
+    """입장~퇴장을 한 덩어리(세션)로 묶는다. 퇴장이 아직 없으면 끝 = None."""
+    sessions, open_ = [], {}  # open_: (사용자ID, 채널ID) -> 열린 세션
     for r in rows:
         t = datetime.strptime(f"{r['날짜']} {r['시간']}", "%Y-%m-%d %H:%M:%S")
-        p = people.setdefault(r["사용자ID"], {
-            "name": r["이름"], "first": t, "last_leave": None,
-            "joined_at": None, "seconds": 0, "channels": [],
-        })
-        p["name"] = r["이름"]  # 가장 최근 닉네임으로
-        if r["채널"] not in p["channels"]:
-            p["channels"].append(r["채널"])
+        key = (r["사용자ID"], r["채널ID"])
         if r["구분"] == JOIN:
-            if p["joined_at"] is None:
-                p["joined_at"] = t
-        else:  # 퇴장
-            if p["joined_at"] is not None:
-                p["seconds"] += (t - p["joined_at"]).total_seconds()
-                p["joined_at"] = None
-            p["last_leave"] = t
+            if key not in open_:  # 이미 입장 상태면(중복 기록) 무시
+                open_[key] = {"user": r["사용자ID"], "name": r["이름"], "channel": r["채널"],
+                              "start": t, "end": None}
+                sessions.append(open_[key])
+        elif key in open_:  # 짝이 없는 퇴장은 무시
+            open_.pop(key)["end"] = t
+        for sess in sessions:
+            if sess["user"] == r["사용자ID"]:
+                sess["name"] = r["이름"]  # 가장 최근 닉네임으로
+    return sessions
 
-    # 아직 나가지 않은 사람: 오늘이면 지금까지, 지난 날짜면 그날 자정까지
-    end_of_day = datetime.strptime(date + " 23:59:59", "%Y-%m-%d %H:%M:%S")
-    until = min(now, end_of_day)
-    for p in people.values():
-        p["still_in"] = p["joined_at"] is not None
-        if p["still_in"]:
-            p["seconds"] += max(0, (until - p["joined_at"]).total_seconds())
+
+def summarize_attendance(rows, date, now=None):
+    """그날(00:00~24:00)에 걸친 참여만 잘라서 사람별로 정리한다.
+
+    - 전날 밤에 들어와 자정을 넘긴 사람: 00:00 부터 계산하고 '전날부터' 표시
+    - 자정이 지나서 나간 사람: 그날 24:00 까지만 계산하고 '자정 이후까지' 표시
+    """
+    now = now or datetime.now()
+    day_start = datetime.strptime(date, "%Y-%m-%d")
+    day_end = day_start + timedelta(days=1)
+    people = {}
+    for sess in build_sessions(rows):
+        start, end = sess["start"], sess["end"]
+        real_end = end or now
+        if start >= day_end or real_end <= day_start:
+            continue  # 그날과 겹치지 않음
+        clip_start, clip_end = max(start, day_start), min(real_end, day_end)
+        p = people.setdefault(sess["user"], {
+            "name": sess["name"], "first": clip_start, "from_yesterday": False,
+            "last_leave": None, "still_in": False, "past_midnight": False,
+            "seconds": 0, "channels": [],
+        })
+        p["name"] = sess["name"]
+        p["seconds"] += max(0, (clip_end - clip_start).total_seconds())
+        if clip_start < p["first"]:
+            p["first"] = clip_start
+        if start < day_start:
+            p["from_yesterday"] = True
+        if sess["channel"] not in p["channels"]:
+            p["channels"].append(sess["channel"])
+        if end is None and now < day_end:
+            p["still_in"] = True
+        elif real_end >= day_end:
+            p["past_midnight"] = True
+        elif p["last_leave"] is None or end > p["last_leave"]:
+            p["last_leave"] = end
+    for p in people.values():  # 퇴장 후 다시 들어와 아직 있으면 '참여 중'이 우선
+        if p["still_in"] or p["past_midnight"]:
+            p["last_leave"] = None
     return sorted(people.values(), key=lambda p: p["first"])
 
 
@@ -524,20 +552,26 @@ async def attendance(ctx, *, date_text: str = None):
 
     channel = ctx.author.voice.channel if ctx.author.voice else None
     try:
-        rows = read_attendance(date, ctx.guild.id, channel.id if channel else None)
+        rows = read_attendance(ctx.guild.id, channel.id if channel else None)
     except OSError:
         await ctx.send("attendance.csv 파일을 읽을 수 없어요. 엑셀 등으로 열려 있다면 닫고 다시 입력해 주세요.")
         return
     where = f"**{channel.name}**" if channel else "**모든 음성 채널**"
-    if not rows:
+    people = summarize_attendance(rows, date)
+    if not people:
         await ctx.send(f"{date} {where} 출석 기록이 없어요.")
         return
 
-    people = summarize_attendance(rows, date)
     lines = [f"📋 {date} {where} 출석부 ({len(people)}명)"]
     for i, p in enumerate(people, 1):
-        leave = "참여 중" if p["still_in"] else f"{p['last_leave']:%H:%M} 퇴장"
-        line = f"{i}. {p['name']} - {p['first']:%H:%M} 입장, {leave} (총 {format_minutes(p['seconds'])})"
+        if p["still_in"]:
+            leave = "참여 중"
+        elif p["past_midnight"]:
+            leave = "자정 이후까지"
+        else:
+            leave = f"{p['last_leave']:%H:%M} 퇴장"
+        enter = "전날부터" if p["from_yesterday"] else f"{p['first']:%H:%M} 입장"
+        line = f"{i}. {p['name']} - {enter}, {leave} (총 {format_minutes(p['seconds'])})"
         if channel is None:
             line += f" [{', '.join(p['channels'])}]"
         lines.append(line)
