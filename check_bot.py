@@ -14,8 +14,8 @@
 3) !출석부 [날짜]
    - 음성 채널에 들어오고 나간 기록(attendance.csv)으로 그날 참가한 사람 목록을 보여줌
    - 음성 채널에 들어가 있으면 그 채널만, 아니면 서버의 모든 음성 채널
-   - 예) !출석부            → 오늘
-         !출석부 2026-12-09 → 그 날짜
+   - 예) !출석부              → 오늘
+         !출석부 2026-12-9    → 그 날짜 (2026.12.9, 12/9, 12월 9일, 1209, 어제 등도 가능)
    - 기록은 봇이 켜져 있는 동안만 남음 (이 폴더의 attendance.csv, 엑셀로 열림)
 4) !참가자
    - 지금 음성 채널에 들어와 있는 사람만 목록으로 보여줌
@@ -24,11 +24,20 @@
 import asyncio
 import csv
 import os
-from datetime import datetime
+import re
+import socket
+import sys
+import traceback
+import zlib
+from datetime import datetime, timedelta
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
+
+# run_bot.bat 에 알려주는 종료 코드
+EXIT_ALREADY_RUNNING = 2  # 이미 같은 봇이 켜져 있음 → 다시 켜지 않음
+EXIT_TOKEN_PROBLEM = 3    # 토큰이 없거나 틀림 → 다시 켜지 않음
 
 # 이 파일(check_bot.py)과 같은 폴더의 .env 에서 DISCORD_TOKEN 읽어오기
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -36,11 +45,31 @@ ENV_PATH = os.path.join(BASE_DIR, ".env")
 load_dotenv(ENV_PATH)
 TOKEN = (os.getenv("DISCORD_TOKEN") or "").strip()
 if not TOKEN:
-    print("토큰을 찾지 못했어요.")
+    print("토큰이 없어요.")
     print(f"이 폴더에 .env 파일이 있는지 확인하세요: {BASE_DIR}")
     print("없으면 같은 폴더의 setup.bat 을 다시 실행하세요.")
-    input("Enter 를 누르면 창이 닫힙니다...")
-    raise SystemExit(1)
+    sys.exit(EXIT_TOKEN_PROBLEM)
+
+
+def ensure_single_instance():
+    """같은 토큰으로 봇이 이미 켜져 있으면 종료한다. (답장이 두 번씩 나가는 것 방지)
+
+    토큰마다 정해진 번호의 내부 포트를 잡아 두고, 이미 잡혀 있으면 다른 봇이 켜져 있는 것.
+    봇이 꺼지면 포트도 자동으로 풀린다.
+    """
+    port = 40000 + zlib.crc32(TOKEN.encode()) % 20000
+    lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        lock.bind(("127.0.0.1", port))
+        lock.listen(1)
+    except OSError:
+        print("이미 이 봇이 켜져 있어요. 두 개를 동시에 켤 수 없어서 이 창은 닫힙니다.")
+        print("(작업 표시줄에 최소화된 검은 창이 있는지 확인하세요)")
+        sys.exit(EXIT_ALREADY_RUNNING)
+    return lock  # 프로그램이 끝날 때까지 들고 있어야 함
+
+
+_instance_lock = ensure_single_instance()
 
 DEFAULT_MINUTES = 3   # !체크시작 기본 대기 시간(분)
 MAX_MINUTES = 60      # 최대 대기 시간(분)
@@ -60,30 +89,129 @@ ATTENDANCE_HEADER = ["날짜", "시간", "구분", "이름", "사용자ID", "채
 JOIN, LEAVE = "입장", "퇴장"
 
 
-def log_attendance(event, member, channel):
+LAST_SEEN_PATH = os.path.join(BASE_DIR, "last_seen.txt")  # 봇이 마지막으로 살아 있던 시각
+
+
+def write_row(when, event, name, user_id, channel_name, channel_id, guild_id):
     """입장/퇴장 한 줄을 attendance.csv 에 추가한다. (엑셀에서 한글이 안 깨지게 utf-8-sig)"""
-    now = datetime.now()
     new_file = not os.path.exists(ATTENDANCE_PATH)
     with open(ATTENDANCE_PATH, "a", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         if new_file:
             writer.writerow(ATTENDANCE_HEADER)
         writer.writerow([
-            now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S"), event,
-            member.display_name, member.id, channel.name, channel.id, channel.guild.id,
+            when.strftime("%Y-%m-%d"), when.strftime("%H:%M:%S"), event,
+            name, user_id, channel_name, channel_id, guild_id,
         ])
+
+
+def log_attendance(event, member, channel, when=None):
+    write_row(when or datetime.now(), event, member.display_name, member.id,
+              channel.name, channel.id, channel.guild.id)
+
+
+def read_all_attendance():
+    if not os.path.exists(ATTENDANCE_PATH):
+        return []
+    with open(ATTENDANCE_PATH, newline="", encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    rows.sort(key=lambda r: (r["날짜"], r["시간"]))  # 날짜·시간순 (같은 시각이면 기록된 순서)
+    return rows
+
+
+def open_sessions(rows):
+    """기록상 아직 '입장' 상태인 사람들: {(서버ID, 사용자ID, 채널ID): 마지막 행}"""
+    state = {}
+    for r in rows:
+        key = (r["서버ID"], r["사용자ID"], r["채널ID"])
+        if r["구분"] == JOIN:
+            state[key] = r
+        else:
+            state.pop(key, None)
+    return state
+
+
+def save_last_seen():
+    with open(LAST_SEEN_PATH, "w", encoding="utf-8") as f:
+        f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def load_last_seen():
+    try:
+        with open(LAST_SEEN_PATH, encoding="utf-8") as f:
+            return datetime.strptime(f.read().strip(), "%Y-%m-%d %H:%M:%S")
+    except (OSError, ValueError):
+        return None
+
+
+@tasks.loop(seconds=30)
+async def heartbeat():
+    save_last_seen()
+
+
+def reconcile_attendance(present, now=None, last_seen=None):
+    """봇이 꺼져 있던 사이의 변화를 맞춘다.
+
+    present: 지금 음성 채널에 있는 사람 {(서버ID, 사용자ID, 채널ID): (이름, 채널이름)}
+    - 기록상 '입장' 인데 지금 그 채널에 없으면 → 봇이 마지막으로 살아 있던 시각에 '퇴장'
+    - 지금 채널에 있는데 기록상 '입장' 상태가 아니면 → 지금 시각에 '입장'
+    """
+    now = now or datetime.now()
+    left_at = last_seen if last_seen and last_seen <= now else now
+    sessions = open_sessions(read_all_attendance())
+    for key, r in sessions.items():
+        if key not in present:
+            joined = datetime.strptime(f"{r['날짜']} {r['시간']}", "%Y-%m-%d %H:%M:%S")
+            write_row(max(left_at, joined), LEAVE, r["이름"], r["사용자ID"],
+                      r["채널"], r["채널ID"], r["서버ID"])
+    for key, (name, channel_name) in present.items():
+        if key not in sessions:
+            guild_id, user_id, channel_id = key
+            write_row(now, JOIN, name, user_id, channel_name, channel_id, guild_id)
 
 
 def read_attendance(date, guild_id, channel_id=None):
     """해당 날짜·서버(·채널)의 기록을 시간순으로 읽는다."""
-    if not os.path.exists(ATTENDANCE_PATH):
-        return []
-    with open(ATTENDANCE_PATH, newline="", encoding="utf-8-sig") as f:
-        rows = [r for r in csv.DictReader(f)
-                if r["날짜"] == date and r["서버ID"] == str(guild_id)
-                and (channel_id is None or r["채널ID"] == str(channel_id))]
-    rows.sort(key=lambda r: r["시간"])
-    return rows
+    return [r for r in read_all_attendance()
+            if r["날짜"] == date and r["서버ID"] == str(guild_id)
+            and (channel_id is None or r["채널ID"] == str(channel_id))]
+
+
+def parse_date(text, today=None):
+    """여러 형식의 날짜를 'YYYY-MM-DD' 로 바꾼다. 알아볼 수 없으면 None.
+
+    가능한 예: 2026-12-9, 2026.12.09, 2026/12/9, 2026년 12월 9일, 26-12-9,
+              12-9, 12/9, 12.9, 12월 9일, 20261209, 1209, 오늘, 어제, 그제
+    """
+    today = today or datetime.now()
+    text = (text or "").strip()
+    words = {"오늘": 0, "어제": 1, "그제": 2, "그저께": 2}
+    if not text or text in words:
+        return (today - timedelta(days=words.get(text, 0))).strftime("%Y-%m-%d")
+
+    nums = re.findall(r"\d+", text)
+    if len(nums) == 1:  # 숫자만 붙여 쓴 경우
+        n = nums[0]
+        if len(n) == 8:
+            nums = [n[:4], n[4:6], n[6:]]
+        elif len(n) == 6:
+            nums = [n[:2], n[2:4], n[4:]]
+        elif len(n) in (3, 4):
+            nums = [n[:-2], n[-2:]]
+        else:
+            return None
+    if len(nums) == 2:
+        year, (month, day) = today.year, map(int, nums)
+    elif len(nums) == 3:
+        year, month, day = map(int, nums)
+        if year < 100:
+            year += 2000
+    else:
+        return None
+    try:
+        return datetime(year, month, day).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
 
 
 def summarize_attendance(rows, date, now=None):
@@ -126,12 +254,34 @@ def format_minutes(seconds):
 @bot.event
 async def on_ready():
     print(f"로그인 완료: {bot.user}")
-    # 봇이 켜질 때 이미 음성 채널에 있던 사람도 입장으로 기록
+    # 봇이 꺼져 있던(또는 연결이 끊겼던) 사이에 나간 사람은 퇴장, 들어온 사람은 입장 처리
+    present = {}
     for guild in bot.guilds:
         for channel in guild.voice_channels:
             for member in channel.members:
                 if not member.bot:
-                    log_attendance(JOIN, member, channel)
+                    key = (str(guild.id), str(member.id), str(channel.id))
+                    present[key] = (member.display_name, channel.name)
+    reconcile_attendance(present, last_seen=load_last_seen())
+    save_last_seen()
+    if not heartbeat.is_running():
+        heartbeat.start()
+
+
+@bot.event
+async def on_message(message):
+    if message.guild is None:
+        return  # DM(개인 메시지)은 받지 않음 — 서버 채널에서만 동작
+    await bot.process_commands(message)
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return  # 없는 명령어(!ㅋㅋ 같은 것)는 조용히 무시
+    if ctx.command and ctx.command.has_error_handler():
+        return  # 명령어별 처리기가 따로 있음
+    traceback.print_exception(type(error), error, error.__traceback__)
 
 
 @bot.event
@@ -241,12 +391,10 @@ async def check_start(ctx, minutes: int = DEFAULT_MINUTES):
 
 
 @bot.command(name="출석부")
-async def attendance(ctx, date: str = None):
-    date = date or datetime.now().strftime("%Y-%m-%d")
-    try:
-        datetime.strptime(date, "%Y-%m-%d")
-    except ValueError:
-        await ctx.send("날짜는 `2026-12-09` 처럼 입력해 주세요. 예) `!출석부 2026-12-09`")
+async def attendance(ctx, *, date_text: str = None):
+    date = parse_date(date_text)
+    if date is None:
+        await ctx.send("날짜를 알아보지 못했어요. 예) `!출석부 12-9`, `!출석부 2026.12.9`, `!출석부 12월 9일`, `!출석부 어제`")
         return
 
     channel = ctx.author.voice.channel if ctx.author.voice else None
@@ -312,4 +460,15 @@ async def command_error(ctx, error):
         raise error
 
 
-bot.run(TOKEN)
+try:
+    bot.run(TOKEN)
+except discord.LoginFailure:
+    print()
+    print("토큰이 틀렸어요.")
+    print("Developer Portal → 봇 → 토큰 초기화 로 새 토큰을 받은 뒤,")
+    print(f"이 폴더의 .env 를 지우고 setup.bat 을 다시 실행하세요: {BASE_DIR}")
+    sys.exit(EXIT_TOKEN_PROBLEM)
+except discord.PrivilegedIntentsRequired:
+    print()
+    print("Developer Portal → 봇 화면에서 Server Members Intent, Message Content Intent 를 켜고 저장하세요.")
+    sys.exit(EXIT_TOKEN_PROBLEM)
