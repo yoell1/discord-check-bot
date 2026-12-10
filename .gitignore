@@ -1,4 +1,5 @@
 .env
 attendance.csv
+attendance_pending.csv
 last_seen.txt
 __pycache__/

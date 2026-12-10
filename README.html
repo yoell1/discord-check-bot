@@ -228,6 +228,10 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 <ul>
 <li>중간에 나갔다 다시 들어오면 <strong>첫 입장 시간</strong>이 표시되고, 참여 시간은 들어와 있던 시간만 합산됩니다.</li>
 <li>기록은 봇 폴더의 <code>attendance.csv</code> 에 쌓이며 <strong>엑셀로 열 수 있습니다.</strong> (날짜, 시간, 입장/퇴장, 이름 등)</li>
+<li><strong>엑셀로 열어 둔 채로 써도 기록은 빠지지 않습니다.</strong> 파일이 열려 있는 동안의 기록은 <code>attendance_pending.csv</code> 에 잠시 모아 두었다가, 엑셀을 닫으면 30초 안에 자동으로 <code>attendance.csv</code> 에 합쳐집니다. 그동안에도 <code>!출석부</code> 결과는 정확하게 나옵니다.</li>
+<li>엑셀에 열려 있는 화면에는 새 기록이 바로 보이지 않습니다. <strong>엑셀을 닫았다가 다시 열면</strong> 보입니다.</li>
+<li>엑셀에서는 <strong>보기만 하고 저장(Ctrl+S)은 하지 마세요.</strong> 저장하면 긴 숫자인 사용자ID가 <code>1.58E+18</code> 처럼 바뀌어, 같은 사람이 두 명으로 나올 수 있습니다. (날짜·시간 모양이나 한글 인코딩이 바뀐 것은 봇이 알아서 원래대로 맞춥니다)</li>
+<li>엑셀로 정리하고 싶으면 <strong>다른 이름으로 저장</strong>해서 그 파일을 편집하세요.</li>
 <li>봇이 꺼져 있던 사이에 나간 사람은, 봇이 다시 켜질 때 <strong>봇이 꺼진 시각에 퇴장</strong>한 것으로 처리됩니다. (계속 "참여 중"으로 남지 않음)</li>
 <li>봇이 꺼져 있던 사이에 들어온 사람은 봇이 켜진 시각에 입장한 것으로 기록됩니다.</li>
 <li><code>attendance.csv</code> 에는 참가자 이름이 들어 있으니 인터넷에 올리지 마세요. (<code>.gitignore</code> 에 들어 있어 GitHub에는 올라가지 않음)</li>
@@ -343,6 +347,14 @@ img{max-width:100%;border:1px solid #ddd;border-radius:6px;margin:6px 0 16px}hr{
 <tr>
 <td>"날짜를 알아보지 못했어요"</td>
 <td>날짜를 <code>12-9</code>, <code>2026.12.9</code>, <code>12월 9일</code> 처럼 입력</td>
+</tr>
+<tr>
+<td><code>attendance_pending.csv</code> 파일이 생김</td>
+<td>정상입니다. <code>attendance.csv</code> 가 엑셀에 열려 있어 잠시 모아 둔 것. 엑셀을 닫으면 자동으로 합쳐지고 사라짐</td>
+</tr>
+<tr>
+<td>같은 사람이 출석부에 두 번 나옴</td>
+<td>엑셀에서 <code>attendance.csv</code> 를 저장해 사용자ID가 바뀐 것 → 앞으로는 저장하지 말고 보기만</td>
 </tr>
 <tr>
 <td><code>!출석부</code> 에 "출석 기록이 없어요"</td>

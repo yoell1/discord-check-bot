@@ -97,17 +97,123 @@ JOIN, LEAVE = "입장", "퇴장"
 LAST_SEEN_PATH = os.path.join(BASE_DIR, "last_seen.txt")  # 봇이 마지막으로 살아 있던 시각
 
 
-def write_row(when, event, name, user_id, channel_name, channel_id, guild_id):
-    """입장/퇴장 한 줄을 attendance.csv 에 추가한다. (엑셀에서 한글이 안 깨지게 utf-8-sig)"""
-    new_file = not os.path.exists(ATTENDANCE_PATH)
-    with open(ATTENDANCE_PATH, "a", newline="", encoding="utf-8-sig") as f:
+# attendance.csv 가 엑셀에 열려 있으면 윈도우가 저장을 막는다.
+# 그동안의 기록은 attendance_pending.csv 에 모아 두었다가, 엑셀을 닫으면 원래 파일로 옮긴다.
+PENDING_PATH = os.path.join(BASE_DIR, "attendance_pending.csv")
+_memory_pending = []  # 임시 파일까지 막혔을 때 마지막으로 보관하는 곳
+
+
+def decode_csv_text(data):
+    """파일 내용을 글자로 바꾼다. 엑셀(한국어 윈도우)에서 '저장'하면 cp949 로 바뀌므로 둘 다 처리."""
+    for encoding in ("utf-8-sig", "cp949"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            pass
+    return data.decode("utf-8", errors="replace")
+
+
+def ensure_utf8(path):
+    """엑셀이 cp949 로 저장해 버린 파일이면 utf-8(BOM) 로 되돌린다. (섞여서 깨지는 것 방지)"""
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return
+    with open(path, "rb") as f:
+        data = f.read()
+    if data.startswith(b"\xef\xbb\xbf"):
+        return
+    try:
+        data.decode("utf-8")
+        return
+    except UnicodeDecodeError:
+        pass
+    text = decode_csv_text(data)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        f.write(text)
+
+
+def append_rows(path, rows):
+    """path 에 rows 를 추가한다. 파일이 잠겨 있으면 OSError. (엑셀에서 한글이 안 깨지게 utf-8-sig)"""
+    ensure_utf8(path)
+    new_file = not os.path.exists(path) or os.path.getsize(path) == 0
+    with open(path, "a", newline="", encoding="utf-8-sig" if new_file else "utf-8") as f:
         writer = csv.writer(f)
         if new_file:
             writer.writerow(ATTENDANCE_HEADER)
-        writer.writerow([
-            when.strftime("%Y-%m-%d"), when.strftime("%H:%M:%S"), event,
-            name, user_id, channel_name, channel_id, guild_id,
-        ])
+        writer.writerows(rows)
+
+
+def normalize_row(r):
+    """엑셀에서 바뀐 날짜·시간 모양(2026/12/9, 9:05 등)을 원래 모양으로 맞춘다. 알 수 없는 줄은 None."""
+    if len(r) < len(ATTENDANCE_HEADER):
+        return None
+    r = [c.strip() for c in r[:len(ATTENDANCE_HEADER)]]
+    nums = re.findall(r"\d+", r[0])
+    if len(nums) != 3:
+        return None
+    try:
+        date = datetime(int(nums[0]), int(nums[1]), int(nums[2])).strftime("%Y-%m-%d")
+        t = [int(x) for x in re.findall(r"\d+", r[1])] + [0, 0]
+        if "오후" in r[1] and t[0] < 12:
+            t[0] += 12
+        if "오전" in r[1] and t[0] == 12:
+            t[0] = 0
+        time = datetime(2000, 1, 1, t[0], t[1], t[2]).strftime("%H:%M:%S")
+    except ValueError:
+        return None
+    if r[2] not in (JOIN, LEAVE):
+        return None
+    return [date, time] + r[2:]
+
+
+def read_rows(path):
+    """path 의 행들을 [리스트] 로 읽는다. 파일이 없으면 빈 목록, 잠겨 있으면 OSError."""
+    if not os.path.exists(path):
+        return []
+    with open(path, "rb") as f:
+        text = decode_csv_text(f.read())
+    rows = list(csv.reader(text.splitlines()))
+    return [n for n in (normalize_row(r) for r in rows[1:]) if n]
+
+
+def flush_pending():
+    """모아 둔 기록을 attendance.csv 로 옮긴다. 아직 잠겨 있으면 그대로 둔다."""
+    global _memory_pending
+    try:
+        waiting = read_rows(PENDING_PATH)
+    except OSError:
+        return False  # 임시 파일이 열려 있음 → 다음에 다시 시도
+    waiting += _memory_pending
+    if not waiting:
+        return True
+    try:
+        append_rows(ATTENDANCE_PATH, waiting)
+    except OSError:
+        return False  # 아직 엑셀에 열려 있음
+    _memory_pending = []
+    try:
+        os.remove(PENDING_PATH)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass  # 지우지 못하면 다음에 또 옮겨지지만, 읽을 때 중복은 하나로 합쳐짐
+    return True
+
+
+def write_row(when, event, name, user_id, channel_name, channel_id, guild_id):
+    """입장/퇴장 한 줄을 기록한다. attendance.csv 가 잠겨 있으면 임시 파일에 모아 둔다."""
+    row = [when.strftime("%Y-%m-%d"), when.strftime("%H:%M:%S"), event,
+           str(name), str(user_id), str(channel_name), str(channel_id), str(guild_id)]
+    if flush_pending():  # 밀린 기록이 없거나 다 옮겼으면 바로 저장
+        try:
+            append_rows(ATTENDANCE_PATH, [row])
+            return
+        except OSError:
+            pass
+    try:
+        append_rows(PENDING_PATH, [row])
+        print("attendance.csv 가 열려 있어 기록을 잠시 따로 모아 둡니다. (엑셀을 닫으면 자동으로 합쳐짐)")
+    except OSError:
+        _memory_pending.append(row)
 
 
 def log_attendance(event, member, channel, when=None):
@@ -116,11 +222,20 @@ def log_attendance(event, member, channel, when=None):
 
 
 def read_all_attendance():
-    if not os.path.exists(ATTENDANCE_PATH):
-        return []
-    with open(ATTENDANCE_PATH, newline="", encoding="utf-8-sig") as f:
-        rows = list(csv.DictReader(f))
-    rows.sort(key=lambda r: (r["날짜"], r["시간"]))  # 날짜·시간순 (같은 시각이면 기록된 순서)
+    """원래 파일 + 모아 둔 기록을 합쳐 날짜·시간순으로 돌려준다. (같은 줄이 두 번 있으면 하나만)"""
+    raw = read_rows(ATTENDANCE_PATH)  # 엑셀이 열고 있어도 읽기는 됨
+    try:
+        raw += read_rows(PENDING_PATH)
+    except OSError:
+        pass
+    raw += _memory_pending
+    seen, rows = set(), []
+    for r in raw:
+        key = tuple(r)
+        if key not in seen:
+            seen.add(key)
+            rows.append(dict(zip(ATTENDANCE_HEADER, r)))
+    rows.sort(key=lambda r: (r["날짜"], r["시간"]))  # 같은 시각이면 기록된 순서 유지
     return rows
 
 
@@ -152,6 +267,7 @@ def load_last_seen():
 @tasks.loop(seconds=30)
 async def heartbeat():
     save_last_seen()
+    flush_pending()  # 엑셀을 닫았으면 모아 둔 기록을 원래 파일로 옮김
 
 
 def reconcile_attendance(present, now=None, last_seen=None):
@@ -267,7 +383,11 @@ async def on_ready():
                 if not member.bot:
                     key = (str(guild.id), str(member.id), str(channel.id))
                     present[key] = (member.display_name, channel.name)
-    reconcile_attendance(present, last_seen=load_last_seen())
+    flush_pending()
+    try:
+        reconcile_attendance(present, last_seen=load_last_seen())
+    except OSError:
+        print("attendance.csv 를 읽지 못해 이번에는 입장/퇴장 맞추기를 건너뜁니다. (엑셀을 닫아 주세요)")
     save_last_seen()
     if not heartbeat.is_running():
         heartbeat.start()
@@ -403,7 +523,11 @@ async def attendance(ctx, *, date_text: str = None):
         return
 
     channel = ctx.author.voice.channel if ctx.author.voice else None
-    rows = read_attendance(date, ctx.guild.id, channel.id if channel else None)
+    try:
+        rows = read_attendance(date, ctx.guild.id, channel.id if channel else None)
+    except OSError:
+        await ctx.send("attendance.csv 파일을 읽을 수 없어요. 엑셀 등으로 열려 있다면 닫고 다시 입력해 주세요.")
+        return
     where = f"**{channel.name}**" if channel else "**모든 음성 채널**"
     if not rows:
         await ctx.send(f"{date} {where} 출석 기록이 없어요.")
